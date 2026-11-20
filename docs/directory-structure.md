@@ -1,8 +1,8 @@
 # Directory structure
 
 This page describes the directory layout of the `qrb_qcnodes` repository and what
-belongs in each directory. The tree is currently a scaffold: directories and
-build files are in place, but no sources have landed yet.
+belongs in each directory. The Lidar QCNode is the first node with sources;
+the remaining directories are still scaffolding.
 
 Directories with no build file of their own are held by a `.gitkeep`
 placeholder, which carries no meaning other than keeping the directory under
@@ -21,6 +21,7 @@ qrb_qcnodes/
 ├── source/
 │   ├── Common/                  Shared implementation not tied to any node
 │   ├── Library/                 Wrappers over sensor and platform interfaces
+│   │   └── LidarIface/          Vendor-neutral lidar driver interface and drivers
 │   └── Node/
 │       ├── Base/                Node base classes and factory registration
 │       ├── common/              Helpers shared by all sensor nodes
@@ -64,7 +65,7 @@ in `source/Node/` silently drops its tests. The expected names are
 and the public headers reach consumers through the include directories of the
 targets that install them.
 
-Apart from the unit test described below, the leaf build files are placeholders
+Apart from the Lidar node and its unit test, the leaf build files are placeholders
 holding only a comment, so the tree configures and builds cleanly as it stands
 while producing no targets.
 
@@ -127,12 +128,12 @@ the `CMakeLists.txt` of its parent.
 
 ### The unit test template
 
-`tests/unit_test/Node/lidar/` is filled in as the layout to copy when adding
-tests for another node. It holds two files: a `CMakeLists.txt` with the target
-guard, the `HEADERS_DIR` list, one `add_executable()` and an
-`install(TARGETS ... DESTINATION bin)`; and a `gtest_NodeLidar.cpp` with one
-passing case, commented skeletons for the suites a node test usually carries,
-and its own `main()`.
+`tests/unit_test/Node/lidar/` is the layout to copy when adding tests for
+another node. It holds a `CMakeLists.txt` with the target guard, the
+`HEADERS_DIR` list, one `add_executable()` and an
+`install(TARGETS ... DESTINATION bin)`; a `gtest_NodeLidar.cpp` carrying the
+three suites and its own `main()`; and `Mock/FakeLidarDriver.hpp`, the fake
+that stands in for an `ILidarDriver` from `source/Library/LidarIface`.
 
 Three conventions in there are easy to get wrong.
 

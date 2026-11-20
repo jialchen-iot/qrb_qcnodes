@@ -13,8 +13,9 @@
 # if( NOT TARGET <node library> ) return() endif(), so a configuration that
 # does not build a given node drops its tests instead of failing to link.
 #
-# Scaffolding placeholder: every leaf CMakeLists.txt below defines no targets
-# yet. See docs/directory-structure.md for what belongs where.
+# The Lidar QCNode (source/Node/lidar, source/Library/LidarIface) is the first
+# node with sources; the other leaf CMakeLists.txt files are still placeholders.
+# See docs/directory-structure.md for what belongs where.
 
 cmake_minimum_required(VERSION 3.16)
 
