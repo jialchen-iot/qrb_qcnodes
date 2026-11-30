@@ -21,7 +21,8 @@ qrb_qcnodes/
 ├── source/
 │   ├── Common/                  Shared implementation not tied to any node
 │   ├── Library/                 Wrappers over sensor and platform interfaces
-│   │   └── RobotBaseAgilexRanger/  RobotBase driver: AgileX Ranger, over the ugv_sdk
+│   │   ├── RobotBaseAgilexRanger/  RobotBase driver: AgileX Ranger, over the ugv_sdk
+│   │   └── XsensIface/             Xsens MTi sensor interface of the IMU node, over XDA
 │   └── Node/
 │       ├── Base/                Node base classes and factory registration
 │       ├── common/              Helpers shared by all sensor nodes
@@ -37,7 +38,7 @@ qrb_qcnodes/
         │   └── RobotBaseAgilexRanger/  Unit tests for the agilex_ranger driver
         └── Node/
             ├── common/          Unit tests for the shared node helpers
-            ├── imu/             Unit tests for the IMU QCNode
+            ├── imu/             Unit tests for the IMU QCNode, with a mock Xsens sensor
             ├── lidar/           Unit tests for the Lidar QCNode
             └── robot_base/      Unit tests for the RobotBase QCNode
 ```
@@ -111,6 +112,10 @@ the `CMakeLists.txt` of its parent.
 - `source/Library/` — wrappers that isolate the nodes from sensor drivers and
   platform interfaces. One subdirectory per interface. Keeping these separate is
   what lets the nodes be unit tested against mocks instead of real hardware.
+  `XsensIface/` holds the `XsensDevice` interface the IMU node reads its
+  samples through, with its implementation on the Xsens Device API and a factory
+  hook (`SetDeviceFactory()`) through which the unit tests install a mock. It is
+  added by `source/Node/imu`, as it builds only inside a QcNode tree.
   The RobotBase drivers live here too, one `RobotBase<Vendor><Robot>/` per robot
   family: each registers itself with the RobotBase node by name, so the node
   never links a driver or the vendor SDK it fetches, and each can be disabled

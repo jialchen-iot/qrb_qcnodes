@@ -15,7 +15,7 @@
 The repository is organized as one directory per node under `source/Node/`, plus shared code:
 
 - `source/Node/common`: sensor-independent helpers shared by all nodes — configuration parsing, monitoring counters, and buffer utilities.
-- `source/Node/imu`: IMU QCNode. Acquires inertial samples and publishes them as frames.
+- `source/Node/imu`: IMU QCNode. Acquires the orientation, angular velocity and linear acceleration samples of an Xsens MTi inertial sensor through the Xsens Device API (XDA), and delivers them as qrb_contracts `ImuDescriptor_t` samples.
 - `source/Node/lidar`: Lidar QCNode. Acquires scans and publishes them as point cloud frames.
 - `source/Node/realsense`: Intel RealSense QCNode. Acquires the color, depth and IMU streams of a RealSense depth camera (e.g. D455) through librealsense2.
 - `source/Node/robot_base`: RobotBase QCNode. A generic mobile robot base driver: velocity commands in, odometry, transform and battery out, with the robot behind a driver chosen by name. See [RobotBase QCNode](docs/robot_base.md).
@@ -47,7 +47,7 @@ The extension-point interfaces are declared under `include/QC/Node/`, alongside 
 | Component | Responsibility |
 | --- | --- |
 | `source/Node/common` | Shared configuration parsing, monitoring counters, and buffer helpers. |
-| `source/Node/imu` | Acquires inertial samples and converts them into Contract payloads. |
+| `source/Node/imu` | Acquires the samples of an Xsens MTi sensor and delivers them as qrb_contracts `QRB::Memory::ImuDescriptor_t` samples, the way the xsens_mti_ros2_driver ROS node fills `sensor_msgs/Imu`. |
 | `source/Node/lidar` | Acquires scans and converts them into point cloud Contract payloads. |
 | `source/Node/realsense` | Acquires RealSense color (rgb8), depth (16UC1, optionally aligned to color) and IMU samples and delivers them as `RealSenseImageDescriptor_t` images and qrb_contracts `ImuDescriptor_t` samples. |
 | `source/Node/robot_base` | Generic mobile base: velocity commands to a driver, odometry, transform and battery reports. |
@@ -57,7 +57,7 @@ Below is a summary of the currently planned nodes.
 
 | QCNode | Sensor interface | Processor | Features |
 | --- | --- | --- | --- |
-| IMU | Not ready yet | CPU | Inertial sample acquisition and timestamping |
+| IMU | Serial port (Xsens MTi, XDA) | CPU | Orientation, angular velocity and linear acceleration samples with covariances and timestamps, the QCNode counterpart of the xsens_mti_ros2_driver ROS node; sample: `qcrun QCNodeSampleApp -n imu0 -t Imu` (see `tests/sample/SampleImu.cpp`) |
 | Lidar | Not ready yet | CPU | Scan acquisition and point cloud frame generation |
 | RealSense | USB (librealsense2) | CPU | Color, depth (optionally aligned to color) and united accel/gyro IMU samples, the QCNode counterpart of the realsense2_camera ROS node; sample: `qcrun QCNodeSampleApp -n rs0 -t RealSense` (see `tests/sample/SampleRealSense.cpp`) |
 | [RobotBase](docs/robot_base.md) | Per driver; `agilex_ranger`: SocketCAN | CPU | Mobile robot base: velocity commands, odometry, transform, battery; drivers: `agilex_ranger` (AgileX Ranger / Ranger Mini V1, V2, V3) |
@@ -74,7 +74,128 @@ Installation packages and setup instructions are not ready yet.
 
 ## Usage
 
-Usage instructions of the IMU and Lidar nodes are not ready yet.
+Usage instructions of the Lidar node are not ready yet.
+
+### IMU QCNode
+
+The IMU node (`QC_NODE_TYPE_IMU`, [`include/QC/Node/Imu.hpp`](include/QC/Node/Imu.hpp)) opens an Xsens MTi inertial sensor on a serial port through the Xsens Device API (XDA) and delivers, one event per sample through the node callback, a qrb_contracts `QRB::Memory::ImuDescriptor_t` at index 0 of the frame descriptor. It is the QCNode counterpart of the [xsens_mti_ros2_driver](https://github.com/xsenssupport/Xsens_MTi_ROS_Driver_and_Ntrip_Client) ROS node, and fills the descriptor the way that driver fills its `/imu/data` topic (`sensor_msgs/Imu`):
+
+| `ImuDescriptor_t` field | Content | xsens_mti_ros2_driver |
+| --- | --- | --- |
+| `orientation` | Quaternion of the filter of the sensor. Unknown for an IMU without a filter, e.g. an MTi-1: the identity, with covariance[0] = -1 | `orientation` |
+| `angular_velocity` | Calibrated rate of turn, rad/s | `angular_velocity` |
+| `linear_acceleration` | Calibrated acceleration, m/s^2, gravity included | `linear_acceleration` |
+| `*_covariance` | The square of the configured standard deviation on the diagonal; covariance[0] = -1 for an estimate the sensor does not output | `*_stddev` parameters |
+| `frameId` | `frame_id` attribute | `frame_id` |
+| `timestampNs` | Time of the sample, see `time_source`. The time base is decided once per run | `header.stamp` (`time_option`) |
+| `id` | The packet counter of the sensor, continued over its 16-bit wrap (the node's own count from 0 for a sensor that sends none). A gap is a sample lost between the sensor and the node (`lost`), or dropped by the node because its queue was full (`dropped`) | none |
+
+The sensor delivers its packets from a thread of XDA. The node does not run the application callback there, which would hold the sensor back until its serial buffer overflows: it queues the samples (`queue_size`, the oldest is dropped when the queue is full, as the driver does, and counted) and delivers them from a thread of its own, in order. The delivered descriptor needs no buffer and is valid during the callback only; the application copies it if it keeps it.
+
+What differs from the driver:
+
+- The driver publishes `/imu/data` only for the sensors with a filter (AHRS, VRU, GNSS/INS). The node also delivers the samples of an IMU without a filter, e.g. an MTi-1 or MTi-610, with the orientation unknown.
+- The driver takes the orientation covariance of an MTi Sirius or Avior from the packet. The node always uses `orientation_stddev`.
+- The driver estimates the gyroscope bias for 6 seconds after it started, and again at an interval if asked to. The node does not: keep the sensor still when it starts, or have the bias estimated with MT Manager.
+- The driver takes the UTC time of a packet as it is. The node uses it only if the sensor reports the date, the time of day and the seconds as valid, and decides the time base once per run, so that the stamps do not step: see `time_source`.
+- The driver takes the sample time counter to wrap at 2^32 ticks. It wraps after a day (864000000 ticks), so the driver steps back by a day then; the node handles both, and uses the 64-bit sample time of XDA where the sensor sends the coarse and the fine one.
+
+#### Requirements
+
+- An Xsens MTi that the xsens_mti_ros2_driver supports, on a serial port that the user of the node can read and write, e.g. `/dev/ttyUSB0`. Without `port` the node scans for the sensor, and XDA looks only at the USB serial ports of Xsens and FTDI adapters (it needs `libudev.so` for that, else only `/dev/ttyUSB*`). A sensor on an on-board UART (`/dev/ttyS*`, `/dev/ttyHS*`), or behind another USB adapter (CP210x, CH340, a generic CDC `ttyACM`), is found only with `port`.
+- qcnode built with this node and its sample, see [Build from source](#build-from-source). The node is built on the Xsens Device API (xspublic) of the xsens_mti_ros2_driver, the version of the `xsens-mti-ros2-driver` recipe of meta-qcom-robotics-sdk.
+
+#### Run the sample
+
+Run from `/usr`, where `qcrun` finds `lib/`:
+
+```bash
+cd /usr
+
+# the first MTi found on any serial port, for 10 seconds
+qcrun QCNodeSampleApp -d -T 10 -n imu0 -t Imu
+
+# the counterpart of the parameters of xsens_mti_node.yaml
+#   scan_for_devices: false, port: /dev/ttyUSB0, baudrate: 921600, enable_deviceConfig: true,
+#   output_data_rate: 200, time_option: 0, frame_id: imu_link
+qcrun QCNodeSampleApp -d -n imu0 -t Imu \
+  -k port -v /dev/ttyUSB0 -k baudrate -v 921600 \
+  -k configure_device -v true -k output_data_rate -v 200 \
+  -k time_source -v mti_utc -k frame_id -v imu_link
+
+# two sensors in one process, each on its own port (the device id, as shown by MT Manager, is
+# checked when it is given)
+qcrun QCNodeSampleApp -d \
+  -n imu_front -t Imu -k port -v /dev/ttyUSB0 -k device_id -v 00800210C2 -k frame_id -v imu_front \
+  -n imu_rear -t Imu -k port -v /dev/ttyUSB1 -k device_id -v 00800210C3 -k frame_id -v imu_rear
+```
+
+Without `-T` the sample runs until Ctrl+C.
+
+| Attribute | xsens_mti_ros2_driver parameter | Default | Description |
+| --- | --- | --- | --- |
+| `port` | `port`, with `scan_for_devices: false` | none | Serial port of the sensor. Without it the node scans the USB serial ports of Xsens and FTDI adapters, never the on-board UARTs |
+| `baudrate` | `baudrate` | `0` | Baudrate of the sensor. `0` detects it while scanning |
+| `device_id` | `device_id` | none | Hexadecimal device id, to select one of several sensors while scanning, or to check the sensor on `port`. Without it the first MTi found |
+| `frame_id` | `frame_id` | `imu_link` | Frame id of the samples, at most 63 characters |
+| `configure_device` | `enable_deviceConfig` | `false` | Write the output configuration to the sensor: packet counter, sample time and UTC time with every packet, and the acceleration, the rate of turn and (for a sensor with a filter) the orientation at `output_data_rate`. The sensor **keeps** this configuration, it outputs it also after the node, until it is configured again, e.g. with MT Manager. Without `configure_device` the sensor outputs what it was configured for |
+| `output_data_rate` | `output_data_rate` | `100` | Output rate in Hz, with `configure_device`. A rate the sensor cannot do fails the initialization, with the rate it set: XDA does not fail for it, it corrects it |
+| `time_source` | `time_option` 0, 1, 2 | `mti_utc` | The time base is decided once, with the first sample after Start, so that the stamps do not step. `mti_utc`: if that sample has a valid UTC time (date, time of day and seconds resolved: a GNSS sensor with a fix) the UTC time of the sensor, and a packet without it follows the sample time of the sensor from the last UTC time; if it has none, as `mti_sample_time` for the whole run, also if the fix comes later (Stop and Start to take it). `mti_sample_time`: the sample time counter of the sensor (its roll-over is handled), counted from the host time of the first sample; it follows the clock of the sensor, which drifts against the one of the host by some ppm. `host`: the time the host received the sample |
+| `clock` | none | `realtime` | Clock of the timestamps: `realtime` (the ROS time of the driver) or `monotonic` |
+| `orientation_stddev`, `angular_velocity_stddev`, `linear_acceleration_stddev` | the parameters of the same name | `0` | Standard deviation of the estimate: `x,y,z`, or one value for the 3 axes. Sets the diagonal of the covariance |
+| `queue_size` | `maxBufferSize` of `XdaCallback` (5, raised to 32 by the patch of meta-qcom-robotics-sdk) | `32` | Samples queued between the sensor and the callback |
+| `timeout_ms` | none | `1000` | Time without any sample reported as a timeout, 1 to 3600000 |
+| `echo` | none | `true` (`false` with `hz`) | Print the samples |
+| `echo_every` | none | `100` | Print one sample out of this many |
+| `hz` | none | `false` | Print the rate once a second, like `ros2 topic hz` |
+| `imu_topic` | none | none | DataBroker topic of the descriptors, as `std::shared_ptr<QCBufferDescriptorBase_t>` |
+| `imu_file` | none | none | Write every sample to this CSV file |
+| `log_level` | none | `ERROR` | Node log level; `INFO` also logs the model, device id, firmware and port of the sensor |
+
+#### Output
+
+With `echo`, one line per `echo_every` samples:
+
+```
+imu0: imu stamp 1773417212.541964288 imu_link orientation (0.0021, -0.0033, 0.7071, 0.7071) angular_velocity (0.0004, -0.0002, 0.0003) linear_acceleration (0.0912, -0.0460, 9.8120), sample 200
+imu0: imu stamp 1773417213.541960704 imu_link orientation unknown angular_velocity (0.0003, -0.0001, 0.0002) linear_acceleration (0.0915, -0.0457, 9.8118), sample 300
+```
+
+`stamp` is the time of the sample in seconds. `orientation unknown` is a sensor without a filter, e.g. an MTi-1. At rest the linear acceleration is about 9.8 m/s^2 and the angular velocity about 0.
+
+At Stop the sample prints the node counters; `dropped`, `timeouts` and `errors` stay 0 in a healthy run:
+
+```
+imu0: imu 2000 (dropped 0, lost 0), timeouts 0, errors 0
+```
+
+`dropped` counts the samples the queue dropped because the callback could not keep up, `lost` the samples the sensor numbered that never reached the node (a gap in its packet counter: the serial link lost them), `timeouts` the periods of `timeout_ms` without any sample, and `errors` what the sensor reported: errors, e.g. `XRV_DATAOVERFLOW`, which means the baudrate is too low for the output rate, and that it was unplugged or reset. Each is logged, at most one message a second.
+
+#### Check the rate
+
+`-k hz -v true` measures the arrival rate, as `ros2 topic hz` does, once a second and again at Stop:
+
+```
+imu0: imu 200Hz        average rate: 199.980	min: 0.004s max: 0.006s std dev: 0.00031s window: 1995
+```
+
+`min`, `max` and `std dev` are taken over the intervals between consecutive samples, and `window` is the number of intervals since Start.
+
+Record the samples to a CSV file (`index,sample,timestamp_ns,orientation_x,orientation_y,orientation_z,orientation_w,gyro_x,gyro_y,gyro_z,accel_x,accel_y,accel_z`; `sample` is the id of the descriptor, the packet counter of the sensor, so a gap is a sample lost or dropped; the orientation is the identity for a sensor without one) and compute the rate on their timestamps and the lost samples, skipping the first 100 samples while the sensor settles:
+
+```bash
+qcrun QCNodeSampleApp -d -T 15 -n imu0 -t Imu -k configure_device -v true \
+  -k output_data_rate -v 200 -k imu_file -v /tmp/imu.csv
+
+awk -F, 'NR<=101 { next }
+  { ts=$3/1e9
+    if (n) { dt=ts-pts; if (n==1 || dt<mn) mn=dt; if (n==1 || dt>mx) mx=dt; s+=dt; ss+=dt*dt
+             if ($2!=pid+1) gap++ }
+    else t0=ts
+    n++; pts=ts; pid=$2 }
+  END { m=s/(n-1); printf "samples %d  rate %.1f Hz  interval min %.4f max %.4f std %.5f s  sample gaps %d\n",
+        n, (n-1)/(pts-t0), mn, mx, sqrt(ss/(n-1)-m*m), gap }' /tmp/imu.csv
+```
 
 ### RealSense camera QCNode
 
@@ -310,9 +431,38 @@ readelf -d libQCNode.so | grep realsense
 QCNodeSampleApp 2>&1 | grep "register sample type RealSense"
 ```
 
+### IMU node
+
+The IMU node is built on the Xsens Device API (XDA, `xspublic`). XDA is part of the Xsens MTi ROS 2 driver, in its `lib/xspublic` directory ([xsens_mti_ros2_driver](https://github.com/xsenssupport/Xsens_MTi_ROS_Driver_and_Ntrip_Client), the `xsens-mti-ros2-driver` recipe of [meta-qcom-robotics-sdk](https://github.com/qualcomm-linux/meta-qcom-robotics-sdk) builds it from revision `d6b87ec`). The driver does not install xspublic as a library: it builds it with `make` inside its source tree. The IMU node builds it from there instead, with the toolchain of the QcNode build and out of the source tree, as the static library `QCNodeXsensIface` together with its own wrapper (`source/Library/XsensIface`). Point `XSPUBLIC_ROOT` at the directory that holds `xstypes/`, `xscommon/` and `xscontroller/`, as a CMake variable or in the environment of the build:
+
+```bash
+cmake -DXSPUBLIC_ROOT=<xsens_mti_ros2_driver>/src/xsens_mti_ros2_driver/lib/xspublic ...
+```
+
+- Yocto: register the node directory as for the other nodes (`imu:QCNodeImu` in `qrb_qcnodes.cmake`), and make the qcnode recipe fetch the sources of the `xsens-mti-ros2-driver` recipe and export `XSPUBLIC_ROOT` as the path of their `lib/xspublic`. A node directory registered like this insists on the sources: the configuration fails without `XSPUBLIC_ROOT`. The node needs `qrb_contracts` next to this repository, like the other nodes.
+- QcNode top level that adds this repository as a whole: `source/Node/CMakeLists.txt` builds the IMU node when `XSPUBLIC_ROOT` is set, and says that it does not build it otherwise, so the other nodes configure as before. Registering the directory too is harmless, it is added once.
+- QcNode tree: add `source/Node/imu` to the QcNode build and link it into `QCNode`, as for the other nodes (`source/Node/imu` builds the OBJECT library `QCNodeImu` and adds `tests/sample/SampleImu.cpp` to `QCNodeSample`). The third party sources of xspublic are built without warnings enabled, so that `-Werror` does not apply to them.
+
+The node registers with QCNodeFactory as `QC_NODE_TYPE_CUSTOM_4` (`QC_NODE_TYPE_IMU`): CUSTOM_0 is the Demo node, CUSTOM_1 the RealSense node, CUSTOM_2 the HCM stream probe node and CUSTOM_3 the HCM IPC adapter node of qrb_ros_adapter. CUSTOM_5 is the RobotBase node. A type registered twice does not fail a release build, the first registration wins and the application gets the wrong node (an IMU node on CUSTOM_3 makes the IPC adapter node impossible to create in the same `libQCNode.so`): keep the types apart across the repositories.
+
+Check the result: `libQCNode.so` has the sensor interface, and `libQCNodeSample.so` registers the `Imu` sample type.
+
+```bash
+nm -D --defined-only libQCNode.so | grep CreateXdaDevice
+QCNodeSampleApp 2>&1 | grep "register sample type Imu"
+```
+
 ## Test
 
-Test instructions are not ready yet.
+### IMU node
+
+The unit tests of the IMU node (`tests/unit_test/Node/imu`, installed as `bin/gtest_NodeImu`) need no sensor: a scripted Xsens sensor, `tests/unit_test/Node/imu/Mock/MockXsensDevice.hpp`, replaces the real one through the `SetDeviceFactory()` of `source/Library/XsensIface`. They cover the parsing and rejection of the configuration (also a value of the wrong type), the lifecycle calls (also out of order, `Stop()` from the callback, a sensor that does not confirm `Stop()`), the content of the samples (estimates a sensor does not output, covariances), the numbering by the packet counter and the lost samples, the three time sources and the time base decided once, the queue overflow, the timeouts and the monitoring, and the time helpers of the sensor interface: the unwrapping of the sample time over its wraps, the UTC time.
+
+```bash
+./bin/gtest_NodeImu
+```
+
+Test instructions of the other nodes are not ready yet.
 
 ## Contributing
 

@@ -24,6 +24,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the rates (`hz`), prints the calibration and TF (`info`), publishes every stream, records
   the IMU and a per-sample frame log; `tests/tools/realsense_sync_report.py` reports frame
   delivery and inter-camera synchronization from the frame logs.
+- IMU QCNode (`source/Node/imu`, node type `QC_NODE_TYPE_CUSTOM_4`; CUSTOM_3 is the IPC adapter node of qrb_ros_adapter): the orientation, angular
+  velocity and linear acceleration samples of an Xsens MTi inertial sensor through the Xsens Device
+  API (XDA), delivered as qrb_contracts `ImuDescriptor_t` samples the way the xsens_mti_ros2_driver
+  ROS node fills `sensor_msgs/Imu`: covariances from the configured standard deviations, ids from
+  the packet counter of the sensor with the lost samples counted, a time base decided once per run
+  (UTC time of the sensor when it is valid, else its sample time, unwrapped over its wraps, or the
+  host time), a bounded queue between the sensor and the callback with drop and timeout counters,
+  and what the sensor reports (errors, unplugged, reset) logged and counted. The Xsens MTi
+  interface is `source/Library/XsensIface`, built from the xspublic sources of the Xsens MTi ROS 2
+  driver (`XSPUBLIC_ROOT`; the node is skipped when the repository is added as a whole without it).
+  Its `Imu` sample (`qcrun QCNodeSampleApp -n imu0 -t Imu`) with rate measurement (`hz`), DataBroker
+  topic and CSV recording, and the unit tests `gtest_NodeImu`, which run against a scripted sensor.
 
 ### Changed
 - RealSense QCNode: the camera is driven per sensor instead of through `rs2::pipeline`.

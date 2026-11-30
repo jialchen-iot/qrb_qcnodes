@@ -10,3 +10,11 @@ option( ENABLE_ROBOT_BASE_AGILEX
 if( ENABLE_ROBOT_BASE_AGILEX )
     add_subdirectory(RobotBaseAgilexRanger)
 endif()
+
+# One add_subdirectory() per sensor or platform interface wrapper. Keeping each
+# wrapper behind its own target is what lets the nodes be unit tested against
+# mocks instead of real hardware.
+#
+# XsensIface, the Xsens MTi interface the IMU node wraps, is not added here: it
+# builds only inside a QcNode tree and needs the Xsens Device API (XSPUBLIC_ROOT),
+# so source/Node/imu adds it. The interface of the Lidar node is not decided yet.
