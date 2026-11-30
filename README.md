@@ -18,6 +18,8 @@ The repository is organized as one directory per node under `source/Node/`, plus
 - `source/Node/imu`: IMU QCNode. Acquires inertial samples and publishes them as frames.
 - `source/Node/lidar`: Lidar QCNode. Acquires scans and publishes them as point cloud frames.
 - `source/Node/realsense`: Intel RealSense QCNode. Acquires the color, depth and IMU streams of a RealSense depth camera (e.g. D455) through librealsense2.
+- `source/Node/robot_base`: RobotBase QCNode. A generic mobile robot base driver: velocity commands in, odometry, transform and battery out, with the robot behind a driver chosen by name. See [RobotBase QCNode](docs/robot_base.md).
+- `source/Library/RobotBaseAgilexRanger`: the `agilex_ranger` RobotBase driver, which drives the AgileX Ranger robots as `ranger_base_node` of [ranger_ros2](https://github.com/agilexrobotics/ranger_ros2).
 
 Public headers are installed from `include/QC/`, and tests live under `tests/`. See [directory structure](docs/directory-structure.md) for the full layout and for what belongs in each directory.
 
@@ -48,6 +50,8 @@ The extension-point interfaces are declared under `include/QC/Node/`, alongside 
 | `source/Node/imu` | Acquires inertial samples and converts them into Contract payloads. |
 | `source/Node/lidar` | Acquires scans and converts them into point cloud Contract payloads. |
 | `source/Node/realsense` | Acquires RealSense color (rgb8), depth (16UC1, optionally aligned to color) and IMU samples and delivers them as `RealSenseImageDescriptor_t` images and qrb_contracts `ImuDescriptor_t` samples. |
+| `source/Node/robot_base` | Generic mobile base: velocity commands to a driver, odometry, transform and battery reports. |
+| `source/Library/RobotBaseAgilexRanger` | RobotBase driver for the AgileX Ranger robots over CAN, through the AgileX ugv_sdk. |
 
 Below is a summary of the currently planned nodes.
 
@@ -56,6 +60,7 @@ Below is a summary of the currently planned nodes.
 | IMU | Not ready yet | CPU | Inertial sample acquisition and timestamping |
 | Lidar | Not ready yet | CPU | Scan acquisition and point cloud frame generation |
 | RealSense | USB (librealsense2) | CPU | Color, depth (optionally aligned to color) and united accel/gyro IMU samples, the QCNode counterpart of the realsense2_camera ROS node; sample: `qcrun QCNodeSampleApp -n rs0 -t RealSense` (see `tests/sample/SampleRealSense.cpp`) |
+| [RobotBase](docs/robot_base.md) | Per driver; `agilex_ranger`: SocketCAN | CPU | Mobile robot base: velocity commands, odometry, transform, battery; drivers: `agilex_ranger` (AgileX Ranger / Ranger Mini V1, V2, V3) |
 
 ## Supported targets
 

@@ -21,20 +21,25 @@ qrb_qcnodes/
 ├── source/
 │   ├── Common/                  Shared implementation not tied to any node
 │   ├── Library/                 Wrappers over sensor and platform interfaces
+│   │   └── RobotBaseAgilexRanger/  RobotBase driver: AgileX Ranger, over the ugv_sdk
 │   └── Node/
 │       ├── Base/                Node base classes and factory registration
 │       ├── common/              Helpers shared by all sensor nodes
 │       ├── imu/                 IMU QCNode implementation
 │       ├── lidar/               Lidar QCNode implementation
 │       └── realsense/           Intel RealSense camera QCNode implementation
+│       └── robot_base/          RobotBase QCNode implementation
 └── tests/
     ├── sample/                  Sample application showing graph integration
     ├── tools/                   Host-side scripts (RealSense frame/sync report)
     └── unit_test/
+        ├── Library/
+        │   └── RobotBaseAgilexRanger/  Unit tests for the agilex_ranger driver
         └── Node/
             ├── common/          Unit tests for the shared node helpers
             ├── imu/             Unit tests for the IMU QCNode
-            └── lidar/           Unit tests for the Lidar QCNode
+            ├── lidar/           Unit tests for the Lidar QCNode
+            └── robot_base/      Unit tests for the RobotBase QCNode
 ```
 
 ## Build files
@@ -59,9 +64,7 @@ link. The same guard is what lets this repository still configure on its own,
 with every test dropping out.
 
 Because the tests guard on the node library's target name, renaming a target
-in `source/Node/` silently drops its tests. The expected names are
-`QCNodeImu` and `QCNodeLidar`.
-
+in `source/Node/` silently drops its tests. 
 `docs/` and `include/` carry no `CMakeLists.txt`. They hold nothing buildable,
 and the public headers reach consumers through the include directories of the
 targets that install them.
@@ -108,6 +111,10 @@ the `CMakeLists.txt` of its parent.
 - `source/Library/` — wrappers that isolate the nodes from sensor drivers and
   platform interfaces. One subdirectory per interface. Keeping these separate is
   what lets the nodes be unit tested against mocks instead of real hardware.
+  The RobotBase drivers live here too, one `RobotBase<Vendor><Robot>/` per robot
+  family: each registers itself with the RobotBase node by name, so the node
+  never links a driver or the vendor SDK it fetches, and each can be disabled
+  with its `ENABLE_ROBOT_BASE_<NAME>` option.
 - `source/Node/Base/` — the node base classes, frame descriptor plumbing, and
   the factory that maps a node name to its constructor.
 - `source/Node/common/` — helpers shared by the sensor nodes themselves:
