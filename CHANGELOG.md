@@ -8,6 +8,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Lidar QCNode (`QCNodeLidar`, `QC_NODE_TYPE_CUSTOM_6`): a vendor-neutral
+  point cloud source. Frames are published as
+  `QRB::Memory::Vendor::Livox::CustomMsgDescriptor_t` (`livox_custom`) or
+  `QRB::Memory::PointCloudDescriptor_t` (`livox`), with the data of
+  livox_ros_driver2 (see below), framed by
+  time or by the driver, stamped with CLOCK_REALTIME or the sensor clock.
+- `QCNodeLidarIface`: a static library with the `ILidarDriver` interface and
+  its factory, linked through `QCNodeLidar`, with a Livox-SDK2 driver
+  (MID-360, HAP) built when the SDK is found. The driver configures each
+  device from the `lidar_configs` of the SDK configuration file (point data
+  type, scan pattern, extrinsics) and switches it to Normal mode, as
+  livox_ros_driver2 does.
+- Lidar QCNode parity with livox_ros_driver2 for ROS 2 (Jazzy):
+  - `livox` point format, the 26 B driver layout with `tag`, `line` and an
+    absolute float64 ns `timestamp`;
+  - `livox_custom` point format (xfer_format 1): a qrb_contracts
+    `Vendor::Livox::CustomMsgDescriptor_t` with the data of
+    `livox_ros_driver2::msg::CustomMsg` (`timebase`, `point_num`, `lidar_id`)
+    and 20 B `CustomPoint_t` points: `offsetTime` after `timebase`, x/y/z,
+    `reflectivity`, `tag`, `line`;
+  - the defaults give the livox_ros_driver2 output without any option
+    (`msg_MID360_launch.py`, xfer_format 1): `pointFormat` `livox_custom`,
+    `frameId` and `imuFrameId` `livox_frame`, `timestampSource` `auto`
+    (device time while synced, else CLOCK_REALTIME), `filterZeroPoints` false,
+    `imuAccelInG` true; only the livox_ros_driver2 outputs are offered;
+  - `auto` timestampSource, the default: the sensor clock while it is synced,
+    else the host, as livox_ros_driver2;
+  - the `extrinsic_parameter` of `lidar_configs` is applied on the host
+    (`applyExtrinsic`, default on);
+  - `blind_spot_set` and `dual_emit_en` are sent to the device, and spherical
+    (`pcl_data_type` 3) and dual-return data are decoded;
+  - the built-in IMU is enabled (`enableImu`, default on) and every sample is
+    published as a `QRB::Memory::ImuDescriptor_t` into the `imu` output
+    buffers (`imuFrameId`), with acceleration in g like livox_ros_driver2, or
+    in m/s^2 with `imuAccelInG` false, orientation (0, 0, 0, 1) and all
+    covariances 0; without an `imu` output the samples are only counted;
+  - the QCNode buffer model of the RobotBase node: `outputBuffers` gives the
+    buffers of the `lidar` (required) and `imu` outputs, `globalBufferIdMap`
+    their frame descriptor slots (default `lidar` 0, `imu` 1), and
+    `GetOptions()` reports the slots in use as `bufferIdMap`.
+- `SampleLidar`, run with `QCNodeSampleApp -t Lidar`.
+- Unit tests for the Lidar QCNode against a fake lidar driver.
 - Repository documentation: README, contributing guidelines, code of conduct,
   security policy and license.
 - RealSense QCNode (`source/Node/realsense`), the counterpart of the realsense2_camera
