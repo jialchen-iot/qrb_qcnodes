@@ -38,6 +38,7 @@ struct FakeLidarState
 
     Library::ILidarDriver::PacketCallback_t packetCb;
     Library::ILidarDriver::EventCallback_t eventCb;
+    Library::ILidarDriver::ImuCallback_t imuCb;
 
     /** @brief Deliver one packet as the driver thread would. */
     void Feed( uint64_t timestampNs, const std::vector<Library::LidarPoint_t> &points,
@@ -52,6 +53,21 @@ struct FakeLidarState
         if ( packetCb )
         {
             packetCb( packet );
+        }
+    }
+
+    /** @brief Deliver one IMU sample as the driver thread would. */
+    void FeedImu( uint64_t timestampNs, float gyroZ = 0.0f, float accZ = 1.0f,
+                  bool bTimeSynced = true )
+    {
+        Library::LidarImuSample_t sample = {};
+        sample.timestampNs = timestampNs;
+        sample.bTimeSynced = bTimeSynced;
+        sample.gyroZ = gyroZ;
+        sample.accZ = accZ;
+        if ( imuCb )
+        {
+            imuCb( sample );
         }
     }
 
@@ -89,6 +105,11 @@ public:
     void SetEventCallback( EventCallback_t callback ) override
     {
         m_pState->eventCb = std::move( callback );
+    }
+
+    void SetImuCallback( ImuCallback_t callback ) override
+    {
+        m_pState->imuCb = std::move( callback );
     }
 
     bool HasFrameBoundary() const override { return m_pState->bFrameBoundary; }

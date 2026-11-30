@@ -24,7 +24,10 @@ set( HEADERS_DIR ${QRB_QCNODES_ROOT}/include            # this repository's publ
 
 add_executable( gtest_NodeLidar gtest_NodeLidar.cpp )
 target_include_directories( gtest_NodeLidar PUBLIC ${HEADERS_DIR} )
-target_link_libraries( gtest_NodeLidar gtest QCNodeLidar QCNodeTestUtils BufferManager )
+# QCNodeLidarIface is an OBJECT library: its objects reach only the targets
+# that link it directly, never through QCNodeLidar.
+target_link_libraries( gtest_NodeLidar gtest QCNodeLidar QCNodeLidarIface QCNodeTestUtils
+                       BufferManager )
 install( TARGETS gtest_NodeLidar DESTINATION bin )
 
 # gtest_main is deliberately not linked: gtest_NodeLidar.cpp carries its own

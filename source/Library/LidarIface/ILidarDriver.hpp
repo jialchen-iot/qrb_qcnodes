@@ -29,7 +29,13 @@ namespace QC
 namespace Library
 {
 
-/** @brief One point, already converted to metres in the sensor frame. */
+/**
+ * @brief One point, already converted to metres.
+ *
+ * The coordinates are in the frame the driver was configured for: drivers that
+ * support extrinsic parameters (e.g. livox "lidar_configs") apply them before
+ * the point is delivered, so the node never transforms points itself.
+ */
 typedef struct LidarPoint
 {
     float x;
@@ -37,8 +43,28 @@ typedef struct LidarPoint
     float z;
     float intensity;   /**< vendor reflectivity/intensity, unscaled */
     uint16_t ring;     /**< laser/line index, 0 if the sensor has no rings */
+    uint8_t tag;       /**< vendor point tag (Livox: return/noise flags), 0 if none */
     uint32_t offsetNs; /**< time of this point after LidarPacket_t::timestampNs */
 } LidarPoint_t;
+
+/**
+ * @brief One sample of the IMU built into the lidar (e.g. Livox MID-360, HAP).
+ *
+ * Units are the ones the sensor reports, the same as livox_ros_driver2
+ * publishes on /livox/imu: angular velocity in rad/s, linear acceleration in
+ * g (multiply by 9.80665 for m/s^2).
+ */
+typedef struct LidarImuSample
+{
+    uint64_t timestampNs; /**< sensor time of the sample, in ns, same clock as LidarPacket_t */
+    bool bTimeSynced;     /**< sensor clock is synced (PTP/gPTP/GPS) */
+    float gyroX;          /**< rad/s */
+    float gyroY;
+    float gyroZ;
+    float accX; /**< g */
+    float accY;
+    float accZ;
+} LidarImuSample_t;
 
 /** @brief A batch of points delivered by the driver, typically one UDP packet. */
 typedef struct LidarPacket
@@ -63,6 +89,7 @@ class ILidarDriver
 public:
     typedef std::function<void( const LidarPacket_t &packet )> PacketCallback_t;
     typedef std::function<void( LidarDriverEvent_e event, const char *detail )> EventCallback_t;
+    typedef std::function<void( const LidarImuSample_t &sample )> ImuCallback_t;
 
     virtual ~ILidarDriver() = default;
 
@@ -80,6 +107,8 @@ public:
      */
     virtual void SetPacketCallback( PacketCallback_t callback ) = 0;
     virtual void SetEventCallback( EventCallback_t callback ) = 0;
+    /** @brief Samples of the built-in IMU; never called by a driver without one. */
+    virtual void SetImuCallback( ImuCallback_t callback ) = 0;
 
     /**
      * @brief Whether the driver marks LidarPacket_t::bFrameEnd. Only then may

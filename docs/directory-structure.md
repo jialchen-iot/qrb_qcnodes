@@ -28,7 +28,7 @@ qrb_qcnodes/
 │       ├── imu/                 IMU QCNode implementation
 │       └── lidar/               Lidar QCNode implementation
 └── tests/
-    ├── sample/                  Sample application showing graph integration
+    ├── sample/                  Samples for QCNodeSampleApp (SampleDemo, SampleLidar)
     └── unit_test/
         └── Node/
             ├── common/          Unit tests for the shared node helpers
@@ -120,6 +120,9 @@ the `CMakeLists.txt` of its parent.
 - `tests/sample/` — a sample application that builds a graph from these nodes
   and runs it. This is the reference for how the nodes are meant to be
   configured and wired together, and doubles as a manual smoke test on target.
+  Each node adds its `Sample<Node>.cpp` to qcnode's `QCNodeSample` from its own
+  `CMakeLists.txt` (deferred `target_sources`), so `qcrun QCNodeSampleApp -t
+  Lidar` runs `SampleLidar.cpp`.
 - `tests/unit_test/Node/` — GoogleTest unit tests, one directory per node,
   mirroring the layout of `source/Node/`. Test files are named
   `gtest_<unit under test>.cpp`. Mocks and stubs that stand in for the

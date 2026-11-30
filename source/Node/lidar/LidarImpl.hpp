@@ -22,9 +22,9 @@ namespace Node
 /**
  * @brief Implementation shared by Lidar and LidarMonitoring.
  *
- * Threading: OnPacket() and OnDriverEvent() run on a driver thread, every
- * other method on the caller's thread. m_lock guards the slot pool, the open
- * frame and the frame counters. The event callback is always invoked without
+ * Threading: OnPacket(), OnDriverEvent() and OnImu() run on driver threads, every
+ * other method on the caller's thread. m_lock guards the slot pools, the open
+ * frame and the frame and IMU counters. The event callback is always invoked without
  * m_lock held, so a consumer may hand the buffer straight back with
  * ProcessFrameDescriptor() from inside it.
  */
@@ -51,6 +51,8 @@ public:
     void OnPacket( const Library::LidarPacket_t &packet );
     /** @brief The driver event callback. */
     void OnDriverEvent( Library::LidarDriverEvent_e event, const char *detail );
+    /** @brief The driver IMU callback. */
+    void OnImu( const Library::LidarImuSample_t &sample );
 
 private:
     typedef struct OutputSlot
@@ -61,12 +63,25 @@ private:
         bool bFree;                                  /**< in m_freeSlots */
     } OutputSlot_t;
 
+    typedef struct ImuSlot
+    {
+        QRB::Memory::ImuDescriptor_t *pImu; /**< caller owned output buffer */
+        bool bFree;                         /**< in m_freeImuSlots */
+    } ImuSlot_t;
+
     static constexpr int32_t NO_SLOT = -1;
 
     QCStatus_e RegisterBuffers( const LidarConfig_t &config,
                                 std::vector<std::reference_wrapper<QCBufferDescriptorBase_t>> &buffers );
+    QCStatus_e RegisterImuBuffers( const LidarConfig_t &config,
+                                   std::vector<std::reference_wrapper<QCBufferDescriptorBase_t>> &buffers );
+    /** @brief PointCloudDescriptor_t::timestampNs and ImuDescriptor_t::timestampNs. */
+    uint64_t StampNs( uint64_t sensorTimestampNs, bool bTimeSynced ) const;
+    QCStatus_e ReturnCloudLocked( QCBufferDescriptorBase_t &bufDesc );
+    QCStatus_e ReturnImuLocked( QCBufferDescriptorBase_t &bufDesc );
+    void PublishImu( int32_t slotIdx );
     void SetLayout( QRB::Memory::PointCloudDescriptor_t &cloud ) const;
-    void OpenFrame( uint64_t sensorTimestampNs );
+    void OpenFrame( uint64_t sensorTimestampNs, bool bTimeSynced );
     void AppendPoints( const Library::LidarPacket_t &packet );
     void CloseFrame( std::vector<int32_t> &ready );
     void Publish( int32_t slotIdx );
@@ -90,10 +105,14 @@ private:
     uint64_t m_frameIntervalNs;
     bool m_bFilterZeroPoints;
     std::string m_frameId;
+    std::string m_imuFrameId;
+    double m_imuAccelScale; /**< driver g to linear_acceleration units */
 
     std::mutex m_lock;
     std::vector<OutputSlot_t> m_slots;
     std::deque<int32_t> m_freeSlots;
+    std::vector<ImuSlot_t> m_imuSlots; /**< fixed between Initialize() and DeInitialize() */
+    std::deque<int32_t> m_freeImuSlots;
 
     // The frame currently being assembled.
     bool m_bFrameOpen;
@@ -106,6 +125,9 @@ private:
     uint64_t m_pointsDropped;
     std::atomic<uint32_t> m_deviceState;
     std::atomic<uint32_t> m_deviceConfigErrors;
+    std::atomic<uint64_t> m_imuSamplesReceived;
+    uint64_t m_imuSamplesPublished;
+    uint64_t m_imuSamplesDropped;
 };
 
 }   // namespace Node

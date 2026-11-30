@@ -28,6 +28,7 @@ using namespace QC::Node;
 using namespace QC::Memory;
 using QC::Library::LidarPoint_t;
 using QC::test::FakeLidarState;
+using QRB::Memory::ImuDescriptor_t;
 using QRB::Memory::PointCloudDescriptor_t;
 
 namespace
@@ -35,10 +36,10 @@ namespace
 
 constexpr uint64_t MS = 1000000ULL;
 
-uint64_t MonotonicNowNs()
+uint64_t HostNowNs()
 {
     struct timespec ts;
-    (void) clock_gettime( CLOCK_MONOTONIC, &ts );
+    (void) clock_gettime( CLOCK_REALTIME, &ts );
     return static_cast<uint64_t>( ts.tv_sec ) * 1000000000ULL + static_cast<uint64_t>( ts.tv_nsec );
 }
 
@@ -48,7 +49,7 @@ struct HostCloud
     std::vector<uint8_t> storage;
     PointCloudDescriptor_t desc;
 
-    HostCloud( uint32_t maxPoints, uint32_t pointStep = 16U )
+    HostCloud( uint32_t maxPoints, uint32_t pointStep = 26U )
         : storage( static_cast<size_t>( maxPoints ) * pointStep, 0xABU )
     {
         desc.name = "LidarPoints";
@@ -89,7 +90,26 @@ struct ReceivedFrame
         return v;
     }
 
-    /** @brief The frame as float32 [width, 4] x, y, z, intensity. */
+    uint32_t U32( uint32_t point, uint32_t offset ) const
+    {
+        uint32_t v;
+        std::memcpy( &v, &bytes[static_cast<size_t>( point ) * pointStep + offset], sizeof( v ) );
+        return v;
+    }
+
+    uint8_t U8( uint32_t point, uint32_t offset ) const
+    {
+        return bytes[static_cast<size_t>( point ) * pointStep + offset];
+    }
+
+    double F64( uint32_t point, uint32_t offset ) const
+    {
+        double v;
+        std::memcpy( &v, &bytes[static_cast<size_t>( point ) * pointStep + offset], sizeof( v ) );
+        return v;
+    }
+
+    /** @brief x, y, z, intensity of every point of a livox frame, as float32 [width, 4]. */
     std::vector<float> Xyzi() const
     {
         std::vector<float> out;
@@ -111,11 +131,12 @@ DataTree MakeConfig( std::vector<uint32_t> bufferIds = { 0U, 1U } )
     dt.Set<uint32_t>( "static.id", 0U );
     dt.Set<std::string>( "static.driver", "fake" );
     dt.Set<uint32_t>( "static.bufferIds", bufferIds );
+    dt.Set<std::string>( "static.pointFormat", "livox" );   // the 26 B harness default
     return dt;
 }
 
 LidarPoint_t Pt( float x, float y, float z, float intensity = 10.0f, uint32_t offsetNs = 0U,
-                 uint16_t ring = 0U )
+                 uint16_t ring = 0U, uint8_t tag = 0U )
 {
     LidarPoint_t p;
     p.x = x;
@@ -123,6 +144,7 @@ LidarPoint_t Pt( float x, float y, float z, float intensity = 10.0f, uint32_t of
     p.z = z;
     p.intensity = intensity;
     p.ring = ring;
+    p.tag = tag;
     p.offsetNs = offsetNs;
     return p;
 }
@@ -135,18 +157,25 @@ struct LidarHarness
     std::shared_ptr<FakeLidarState> pDrv = std::make_shared<FakeLidarState>();
     Lidar lidar{ QC::test::MakeFakeFactory( pDrv ) };
     std::vector<HostCloud> clouds;
+    std::vector<ImuDescriptor_t> imus;   // QCNodeInit_t::buffers after the clouds
     std::vector<ReceivedFrame> frames;
+    std::vector<ImuDescriptor_t> imuEvents;          // copies of the published samples
+    std::vector<const ImuDescriptor_t *> imuEventPtrs;   // and the descriptors they came in
     bool bAutoReturn = false;
 
     explicit LidarHarness( uint32_t numClouds = 2U, uint32_t maxPoints = 16U,
-                           uint32_t pointStep = 16U )
+                           uint32_t pointStep = 26U, uint32_t numImus = 0U )
     {
         clouds.reserve( numClouds );   // descriptors are registered by reference
         for ( uint32_t i = 0; i < numClouds; i++ )
         {
             clouds.emplace_back( maxPoints, pointStep );
         }
+        imus.resize( numImus );
     }
+
+    /** @brief QCNodeInit_t::buffers index of IMU descriptor i. */
+    uint32_t ImuId( uint32_t i ) const { return static_cast<uint32_t>( clouds.size() ) + i; }
 
     QCStatus_e Initialize( DataTree dt )
     {
@@ -157,11 +186,29 @@ struct LidarHarness
         {
             config.buffers.push_back( c.desc );
         }
+        for ( ImuDescriptor_t &imu : imus )
+        {
+            config.buffers.push_back( imu );
+        }
         return lidar.Initialize( config );
     }
 
     void OnEvent( const QCNodeEventInfo_t &event )
     {
+        ImuDescriptor_t *pImu = dynamic_cast<ImuDescriptor_t *>(
+                &event.frameDesc.GetBuffer( QC_NODE_LIDAR_IMU_BUFFER_ID ) );
+        if ( nullptr != pImu )
+        {
+            EXPECT_EQ( QC_STATUS_OK, event.status );
+            imuEvents.push_back( *pImu );
+            imuEventPtrs.push_back( pImu );
+            if ( bAutoReturn )
+            {
+                EXPECT_EQ( QC_STATUS_OK, ReturnImu( pImu ) );
+            }
+            return;
+        }
+
         PointCloudDescriptor_t *pCloud = dynamic_cast<PointCloudDescriptor_t *>(
                 &event.frameDesc.GetBuffer( QC_NODE_LIDAR_POINTS_BUFFER_ID ) );
         ASSERT_NE( nullptr, pCloud );
@@ -206,6 +253,20 @@ struct LidarHarness
         return QC_STATUS_INVALID_BUF;
     }
 
+    QCStatus_e ReturnImu( const ImuDescriptor_t *pImu )
+    {
+        for ( ImuDescriptor_t &imu : imus )
+        {
+            if ( &imu == pImu )
+            {
+                NodeFrameDescriptor frameDesc( QC_NODE_LIDAR_IMU_BUFFER_ID + 1U );
+                (void) frameDesc.SetBuffer( QC_NODE_LIDAR_IMU_BUFFER_ID, imu );
+                return lidar.ProcessFrameDescriptor( frameDesc );
+            }
+        }
+        return QC_STATUS_INVALID_BUF;
+    }
+
     LidarMonitor_t Monitor()
     {
         return static_cast<const LidarMonitor_t &>( lidar.GetMonitoringIfs().Get() );
@@ -217,6 +278,40 @@ struct LidarHarness
 // ---------------------------------------------------------------------------
 // Configuration validation
 // ---------------------------------------------------------------------------
+
+/**
+ * @brief imuBufferIds entries that are not ImuDescriptor_t, out of range or listed twice
+ * @coverage LidarImpl.cpp, RegisterImuBuffers
+ */
+TEST( NodeLidarConfig, BadImuBuffers )
+{
+    {
+        LidarHarness h( 2U, 16U, 26U, 1U );
+        DataTree dt = MakeConfig();
+        dt.Set<uint32_t>( "static.imuBufferIds", std::vector<uint32_t>{ 1U } );   // a cloud
+        EXPECT_EQ( QC_STATUS_INVALID_BUF, h.Initialize( dt ) );
+    }
+    {
+        LidarHarness h( 2U, 16U, 26U, 1U );
+        DataTree dt = MakeConfig();
+        dt.Set<uint32_t>( "static.imuBufferIds", std::vector<uint32_t>{ h.ImuId( 1 ) } );
+        EXPECT_EQ( QC_STATUS_OUT_OF_BOUND, h.Initialize( dt ) );
+    }
+    {
+        LidarHarness h( 2U, 16U, 26U, 1U );
+        DataTree dt = MakeConfig();
+        dt.Set<uint32_t>( "static.imuBufferIds",
+                          std::vector<uint32_t>{ h.ImuId( 0 ), h.ImuId( 0 ) } );
+        EXPECT_EQ( QC_STATUS_BAD_ARGUMENTS, h.Initialize( dt ) );
+        EXPECT_EQ( QC_OBJECT_STATE_INITIAL, h.lidar.GetState() );
+    }
+    {
+        LidarHarness h( 2U, 16U, 26U, 1U );
+        DataTree dt = MakeConfig();
+        dt.Set<std::string>( "static.imuFrameId", "" );
+        EXPECT_NE( QC_STATUS_OK, h.Initialize( dt ) );
+    }
+}
 
 /**
  * @brief Configuration carrying an empty node name
@@ -271,6 +366,15 @@ TEST( NodeLidarConfig, BadEnums )
         dt.Set<std::string>( key, "bogus" );
 
         EXPECT_NE( QC_STATUS_OK, h.Initialize( dt ) ) << key;
+    }
+    // Only the livox_ros_driver2 point formats are offered.
+    for ( const char *format : { "xyzi", "xyzit", "xyzirt" } )
+    {
+        LidarHarness h;
+        DataTree dt = MakeConfig();
+        dt.Set<std::string>( "static.pointFormat", format );
+
+        EXPECT_EQ( QC_STATUS_BAD_ARGUMENTS, h.Initialize( dt ) ) << format;
     }
 }
 
@@ -341,9 +445,8 @@ TEST( NodeLidarConfig, NotAPointCloud )
  */
 TEST( NodeLidarConfig, BufferTooSmall )
 {
-    LidarHarness h( 2U, 1U, 16U );   // room for one 16 B point
-    DataTree dt = MakeConfig();
-    dt.Set<std::string>( "static.pointFormat", "xyzirt" );   // 24 B
+    LidarHarness h( 2U, 1U, 20U );   // room for one 20 B point
+    DataTree dt = MakeConfig();      // livox, 26 B
 
     EXPECT_EQ( QC_STATUS_INVALID_BUF, h.Initialize( dt ) );
 }
@@ -573,13 +676,15 @@ TEST( NodeLidarStateMachine, DeviceEvents )
 TEST( NodeLidar, OneFrame )
 {
     LidarHarness h;
-    ASSERT_EQ( QC_STATUS_OK, h.Initialize( MakeConfig() ) );
+    DataTree dt = MakeConfig();
+    dt.Set<std::string>( "static.timestampSource", "host" );
+    ASSERT_EQ( QC_STATUS_OK, h.Initialize( dt ) );
     ASSERT_EQ( QC_STATUS_OK, h.lidar.Start() );
 
     const uint64_t t0 = 1000U * MS;
-    const uint64_t before = MonotonicNowNs();
+    const uint64_t before = HostNowNs();
     h.pDrv->Feed( t0, { Pt( 1, 2, 3, 50 ), Pt( 4, 5, 6, 60 ) } );
-    const uint64_t after = MonotonicNowNs();
+    const uint64_t after = HostNowNs();
     h.pDrv->Feed( t0 + 50U * MS, { Pt( 7, 8, 9, 70 ) } );
     EXPECT_TRUE( h.frames.empty() );
 
@@ -589,12 +694,12 @@ TEST( NodeLidar, OneFrame )
     const ReceivedFrame &f = h.frames[0];
     EXPECT_EQ( 3U, f.width );
     EXPECT_EQ( 1U, f.height );
-    EXPECT_EQ( 16U, f.pointStep );
-    EXPECT_EQ( 3U * 16U, f.rowStep );
-    EXPECT_EQ( 3U * 16U, f.validSize );
+    EXPECT_EQ( 26U, f.pointStep );
+    EXPECT_EQ( 3U * 26U, f.rowStep );
+    EXPECT_EQ( 3U * 26U, f.validSize );
     EXPECT_TRUE( f.isDense );
-    EXPECT_EQ( "lidar", f.frameId );
-    // Default timestampSource "host": CLOCK_MONOTONIC at the first packet.
+    EXPECT_EQ( "livox_frame", f.frameId );   // default, as the livox_ros_driver2 launch files
+    // timestampSource "host": CLOCK_REALTIME at the first packet.
     EXPECT_LE( before, f.timestampNs );
     EXPECT_GE( after, f.timestampNs );
     const std::vector<float> expected = { 1, 2, 3, 50, 4, 5, 6, 60, 7, 8, 9, 70 };
@@ -605,90 +710,339 @@ TEST( NodeLidar, OneFrame )
 }
 
 /**
- * @brief The xyzi layout is described in the descriptor fields
- * @coverage LidarImpl.cpp, SetLayout
+ * @brief Without options the output is what livox_ros_driver2 publishes with
+ *        msg_MID360_launch.py (xfer_format 1): livox_custom 20 B (CustomPoint), livox_frame,
+ *        device time while synced else host time,
+ *        zero points kept, IMU in g
+ * @coverage LidarConfig.cpp defaults, LidarImpl.cpp OnImu
  */
-TEST( NodeLidar, XyziFields )
+TEST( NodeLidar, RosDefaults )
 {
-    LidarHarness h;
-    DataTree dt = MakeConfig();
-    dt.Set<std::string>( "static.frameId", "livox_frame" );
+    LidarHarness h( 2U, 16U, 20U, 1U );
+    DataTree dt;
+    dt.Set<std::string>( "static.name", "lidar0" );
+    dt.Set<uint32_t>( "static.id", 0U );
+    dt.Set<std::string>( "static.driver", "fake" );
+    dt.Set<uint32_t>( "static.bufferIds", std::vector<uint32_t>{ 0U, 1U } );
+    dt.Set<uint32_t>( "static.imuBufferIds", std::vector<uint32_t>{ h.ImuId( 0 ) } );
     ASSERT_EQ( QC_STATUS_OK, h.Initialize( dt ) );
     ASSERT_EQ( QC_STATUS_OK, h.lidar.Start() );
 
-    h.pDrv->Feed( 0U, { Pt( 1, 1, 1 ) } );
-    h.pDrv->Feed( 100U * MS, {} );
+    const uint64_t t0 = 3000U * MS;
+    h.pDrv->Feed( t0, { Pt( 0, 0, 0 ), Pt( 1, 1, 1 ) } );
+    h.pDrv->FeedImu( t0 + 5U * MS, 0.5f, 1.0f );
+    h.pDrv->Feed( t0 + 100U * MS, {} );
+    ASSERT_EQ( 1U, h.frames.size() );
+    const ReceivedFrame &f = h.frames[0];
+    EXPECT_EQ( 20U, f.pointStep );   // pointFormat livox_custom = CustomPoint layout
+    ASSERT_FALSE( f.fieldNames.empty() );
+    EXPECT_EQ( "offset_time", f.fieldNames[0] );
+    EXPECT_EQ( 2U, f.width );   // (0, 0, 0) kept
+    EXPECT_EQ( "livox_frame", f.frameId );
+    EXPECT_EQ( t0, f.timestampNs );   // synced: device time of the first point
+
+    ASSERT_EQ( 1U, h.imuEvents.size() );
+    const ImuDescriptor_t &imu = h.imuEvents[0];
+    EXPECT_STREQ( "livox_frame", imu.frameId.CStr() );
+    EXPECT_EQ( t0 + 5U * MS, imu.timestampNs );
+    EXPECT_DOUBLE_EQ( 1.0, imu.linear_acceleration.z );   // g
+    EXPECT_DOUBLE_EQ( 0.5, imu.angular_velocity.z );      // rad/s
+    EXPECT_DOUBLE_EQ( 1.0, imu.orientation.w );
+    for ( int i = 0; i < 9; i++ )
+    {
+        EXPECT_DOUBLE_EQ( 0.0, imu.orientation_covariance[i] );
+        EXPECT_DOUBLE_EQ( 0.0, imu.angular_velocity_covariance[i] );
+        EXPECT_DOUBLE_EQ( 0.0, imu.linear_acceleration_covariance[i] );
+    }
+
+    // timestampSource auto: an unsynced sample takes the host clock.
+    EXPECT_EQ( QC_STATUS_OK, h.ReturnImu( &h.imus[0] ) );
+    const uint64_t before = HostNowNs();
+    h.pDrv->FeedImu( t0 + 6U * MS, 0.5f, 1.0f, false );
+    const uint64_t after = HostNowNs();
+    ASSERT_EQ( 2U, h.imuEvents.size() );
+    EXPECT_LE( before, h.imuEvents[1].timestampNs );
+    EXPECT_GE( after, h.imuEvents[1].timestampNs );
+
+    EXPECT_EQ( QC_STATUS_OK, h.lidar.Stop() );
+    EXPECT_EQ( QC_STATUS_OK, h.ReturnImu( &h.imus[0] ) );
+    EXPECT_EQ( QC_STATUS_OK, h.lidar.DeInitialize() );
+}
+
+/**
+ * @brief livox is the 26 B livox_ros_driver2 PointCloud2 layout: tag, line, absolute ns timestamp
+ * @coverage LidarImpl.cpp, SetLayout and AppendPoints livox branch
+ */
+TEST( NodeLidar, LivoxLayout )
+{
+    LidarHarness h( 2U, 16U, 26U );
+    DataTree dt = MakeConfig();
+    dt.Set<std::string>( "static.pointFormat", "livox" );
+    dt.Set<std::string>( "static.timestampSource", "sensor" );
+    ASSERT_EQ( QC_STATUS_OK, h.Initialize( dt ) );
+    ASSERT_EQ( QC_STATUS_OK, h.lidar.Start() );
+
+    const uint64_t t0 = 5000U * MS;
+    h.pDrv->Feed( t0, { Pt( 1, 2, 3, 40, 0U, 0U, 0x10U ), Pt( 4, 5, 6, 50, 1000U, 3U, 0x01U ) } );
+    h.pDrv->Feed( t0 + 20U * MS, { Pt( 7, 8, 9, 60, 500U, 1U, 0U ) } );
+    h.pDrv->Feed( t0 + 100U * MS, {} );
     ASSERT_EQ( 1U, h.frames.size() );
 
-    const std::vector<std::string> names = { "x", "y", "z", "intensity" };
-    const std::vector<uint32_t> offsets = { 0U, 4U, 8U, 12U };
-    EXPECT_EQ( names, h.frames[0].fieldNames );
-    EXPECT_EQ( offsets, h.frames[0].fieldOffsets );
-    EXPECT_EQ( "livox_frame", h.frames[0].frameId );
+    const ReceivedFrame &f = h.frames[0];
+    ASSERT_EQ( 3U, f.width );
+    EXPECT_EQ( 26U, f.pointStep );
+    EXPECT_EQ( 78U, f.rowStep );
+    const std::vector<std::string> names = { "x",   "y",    "z",        "intensity",
+                                             "tag", "line", "timestamp" };
+    const std::vector<uint32_t> offsets = { 0U, 4U, 8U, 12U, 16U, 17U, 18U };
+    EXPECT_EQ( names, f.fieldNames );
+    EXPECT_EQ( offsets, f.fieldOffsets );
+
+    EXPECT_FLOAT_EQ( 4.0f, f.Float( 1, 0 ) );
+    EXPECT_FLOAT_EQ( 50.0f, f.Float( 1, 12 ) );
+    EXPECT_EQ( 0x10U, f.U8( 0, 16 ) );
+    EXPECT_EQ( 0x01U, f.U8( 1, 16 ) );
+    EXPECT_EQ( 0U, f.U8( 0, 17 ) );
+    EXPECT_EQ( 3U, f.U8( 1, 17 ) );
+    EXPECT_EQ( 1U, f.U8( 2, 17 ) );
+    EXPECT_DOUBLE_EQ( static_cast<double>( t0 ), f.F64( 0, 18 ) );
+    EXPECT_DOUBLE_EQ( static_cast<double>( t0 + 1000U ), f.F64( 1, 18 ) );
+    EXPECT_DOUBLE_EQ( static_cast<double>( t0 + 20U * MS + 500U ), f.F64( 2, 18 ) );
 
     EXPECT_EQ( QC_STATUS_OK, h.lidar.Stop() );
     EXPECT_EQ( QC_STATUS_OK, h.lidar.DeInitialize() );
 }
 
 /**
- * @brief xyzit carries each point's time relative to the frame start
- * @coverage LidarImpl.cpp, AppendPoints xyzit branch
+ * @brief livox_custom is the 20 B livox_ros_driver2::msg::CustomPoint layout (xfer_format 1)
+ * @coverage LidarImpl.cpp, SetLayout and AppendPoints livox_custom branch
  */
-TEST( NodeLidar, XyzitTime )
+TEST( NodeLidar, LivoxCustomLayout )
 {
     LidarHarness h( 2U, 16U, 20U );
     DataTree dt = MakeConfig();
-    dt.Set<std::string>( "static.pointFormat", "xyzit" );
+    dt.Set<std::string>( "static.pointFormat", "livox_custom" );
+    dt.Set<std::string>( "static.timestampSource", "sensor" );
     ASSERT_EQ( QC_STATUS_OK, h.Initialize( dt ) );
     ASSERT_EQ( QC_STATUS_OK, h.lidar.Start() );
 
-    h.pDrv->Feed( 0U, { Pt( 1, 1, 1, 1, 0U ), Pt( 2, 2, 2, 2, 1000000U ) } );
-    h.pDrv->Feed( 40U * MS, { Pt( 3, 3, 3, 3, 0U ) } );
-    h.pDrv->Feed( 100U * MS, { Pt( 4, 4, 4 ) } );
+    const uint64_t t0 = 5000U * MS;
+    h.pDrv->Feed( t0, { Pt( 1, 2, 3, 40, 0U, 0U, 0x10U ), Pt( 4, 5, 6, 300, 1000U, 3U, 0x01U ) } );
+    h.pDrv->Feed( t0 + 20U * MS, { Pt( 7, 8, 9, -1, 500U, 1U, 0U ) } );
+    h.pDrv->Feed( t0 + 100U * MS, {} );
     ASSERT_EQ( 1U, h.frames.size() );
 
     const ReceivedFrame &f = h.frames[0];
     ASSERT_EQ( 3U, f.width );
     EXPECT_EQ( 20U, f.pointStep );
-    EXPECT_EQ( "time", f.fieldNames.back() );
-    EXPECT_FLOAT_EQ( 0.0f, f.Float( 0, 16 ) );
-    EXPECT_FLOAT_EQ( 0.001f, f.Float( 1, 16 ) );
-    EXPECT_FLOAT_EQ( 0.040f, f.Float( 2, 16 ) );
-    EXPECT_FLOAT_EQ( 3.0f, f.Float( 2, 12 ) );
+    EXPECT_EQ( 60U, f.rowStep );
+    EXPECT_EQ( t0, f.timestampNs );   // CustomMsg::timebase
+    const std::vector<std::string> names = { "offset_time", "x", "y", "z",
+                                             "reflectivity", "tag", "line" };
+    const std::vector<uint32_t> offsets = { 0U, 4U, 8U, 12U, 16U, 17U, 18U };
+    EXPECT_EQ( names, f.fieldNames );
+    EXPECT_EQ( offsets, f.fieldOffsets );
+
+    EXPECT_EQ( 0U, f.U32( 0, 0 ) );
+    EXPECT_EQ( 1000U, f.U32( 1, 0 ) );
+    EXPECT_EQ( 20U * MS + 500U, f.U32( 2, 0 ) );
+    EXPECT_FLOAT_EQ( 1.0f, f.Float( 0, 4 ) );
+    EXPECT_FLOAT_EQ( 5.0f, f.Float( 1, 8 ) );
+    EXPECT_FLOAT_EQ( 9.0f, f.Float( 2, 12 ) );
+    EXPECT_EQ( 40U, f.U8( 0, 16 ) );
+    EXPECT_EQ( 255U, f.U8( 1, 16 ) );   // clamped
+    EXPECT_EQ( 0U, f.U8( 2, 16 ) );
+    EXPECT_EQ( 0x10U, f.U8( 0, 17 ) );
+    EXPECT_EQ( 0x01U, f.U8( 1, 17 ) );
+    EXPECT_EQ( 3U, f.U8( 1, 18 ) );
+    EXPECT_EQ( 1U, f.U8( 2, 18 ) );
+    EXPECT_EQ( 0U, f.U8( 0, 19 ) );   // pad
 
     EXPECT_EQ( QC_STATUS_OK, h.lidar.Stop() );
     EXPECT_EQ( QC_STATUS_OK, h.lidar.DeInitialize() );
 }
 
 /**
- * @brief xyzirt carries ring as uint16 at 16 and time as float32 at 20
- * @coverage LidarImpl.cpp, AppendPoints xyzirt branch
+ * @brief timestampSource "auto" uses the sensor clock while synced, the host clock otherwise
+ * @coverage LidarImpl.cpp, OpenFrame
  */
-TEST( NodeLidar, XyzirtRing )
+TEST( NodeLidar, AutoTimestamp )
 {
-    LidarHarness h( 2U, 16U, 24U );
+    LidarHarness h;
     DataTree dt = MakeConfig();
-    dt.Set<std::string>( "static.pointFormat", "xyzirt" );
+    dt.Set<std::string>( "static.timestampSource", "auto" );
     ASSERT_EQ( QC_STATUS_OK, h.Initialize( dt ) );
     ASSERT_EQ( QC_STATUS_OK, h.lidar.Start() );
 
-    h.pDrv->Feed( 0U, { Pt( 1, 1, 1, 1, 0U, 0U ), Pt( 2, 2, 2, 2, 2000000U, 3U ) } );
-    h.pDrv->Feed( 100U * MS, {} );
-    ASSERT_EQ( 1U, h.frames.size() );
-
-    const ReceivedFrame &f = h.frames[0];
-    ASSERT_EQ( 2U, f.width );
-    EXPECT_EQ( 24U, f.pointStep );
-    const std::vector<std::string> names = { "x", "y", "z", "intensity", "ring", "time" };
-    const std::vector<uint32_t> offsets = { 0U, 4U, 8U, 12U, 16U, 20U };
-    EXPECT_EQ( names, f.fieldNames );
-    EXPECT_EQ( offsets, f.fieldOffsets );
-    EXPECT_EQ( 0U, f.U16( 0, 16 ) );
-    EXPECT_EQ( 3U, f.U16( 1, 16 ) );
-    EXPECT_EQ( 0U, f.U16( 1, 18 ) );   // padding is zeroed
-    EXPECT_FLOAT_EQ( 0.002f, f.Float( 1, 20 ) );
+    // Synced: the sensor time is kept.
+    h.pDrv->Feed( 1234U * MS, { Pt( 1, 1, 1 ) }, true );
+    // Unsynced (a sensor clock counting from power-on): stamped with the host clock.
+    uint64_t before = HostNowNs();
+    h.pDrv->Feed( 1400U * MS, { Pt( 2, 2, 2 ) }, false );
+    uint64_t after = HostNowNs();
+    h.pDrv->Feed( 1500U * MS, {}, false );
+    ASSERT_EQ( 2U, h.frames.size() );
+    EXPECT_EQ( 1234U * MS, h.frames[0].timestampNs );
+    EXPECT_LE( before, h.frames[1].timestampNs );
+    EXPECT_GE( after, h.frames[1].timestampNs );
 
     EXPECT_EQ( QC_STATUS_OK, h.lidar.Stop() );
+    EXPECT_EQ( QC_STATUS_OK, h.lidar.DeInitialize() );
+}
+
+/**
+ * @brief built-in IMU samples are counted while running only
+ * @coverage LidarImpl.cpp, OnImu and GetMonitorData
+ */
+TEST( NodeLidar, ImuSamplesCounted )
+{
+    LidarHarness h;
+    ASSERT_EQ( QC_STATUS_OK, h.Initialize( MakeConfig() ) );
+    ASSERT_TRUE( static_cast<bool>( h.pDrv->imuCb ) );
+
+    h.pDrv->FeedImu( 0U );   // ready, not running
+    EXPECT_EQ( 0U, h.Monitor().imuSamplesReceived );
+
+    ASSERT_EQ( QC_STATUS_OK, h.lidar.Start() );
+    h.pDrv->FeedImu( 5U * MS, 0.1f, 1.0f );
+    h.pDrv->FeedImu( 10U * MS, 0.1f, 1.0f );
+    EXPECT_EQ( 2U, h.Monitor().imuSamplesReceived );
+
+    EXPECT_EQ( QC_STATUS_OK, h.lidar.Stop() );
+    EXPECT_EQ( QC_STATUS_OK, h.lidar.DeInitialize() );
+    EXPECT_FALSE( static_cast<bool>( h.pDrv->imuCb ) );   // cleared with the driver
+}
+
+/**
+ * @brief IMU samples are published one per event in an ImuDescriptor_t, as sensor_msgs/Imu
+ * @coverage LidarImpl.cpp, OnImu and PublishImu
+ */
+TEST( NodeLidar, ImuPublished )
+{
+    LidarHarness h( 2U, 16U, 26U, 2U );
+    DataTree dt = MakeConfig();
+    dt.Set<std::string>( "static.timestampSource", "sensor" );
+    dt.Set<std::string>( "static.frameId", "lidar_link" );
+    dt.Set<uint32_t>( "static.imuBufferIds", std::vector<uint32_t>{ h.ImuId( 0 ), h.ImuId( 1 ) } );
+    ASSERT_EQ( QC_STATUS_OK, h.Initialize( dt ) );
+    ASSERT_EQ( QC_STATUS_OK, h.lidar.Start() );
+    h.bAutoReturn = true;
+
+    h.pDrv->FeedImu( 7U * MS, 0.5f, 1.0f );
+    h.pDrv->FeedImu( 12U * MS, -0.25f, 0.5f );
+    h.pDrv->FeedImu( 17U * MS );   // both buffers came back, so a third one fits
+    ASSERT_EQ( 3U, h.imuEvents.size() );
+    EXPECT_TRUE( h.frames.empty() );   // IMU events carry no point cloud
+
+    const ImuDescriptor_t &imu = h.imuEvents[0];
+    EXPECT_EQ( 7U * MS, imu.timestampNs );
+    EXPECT_STREQ( "livox_frame", imu.frameId.CStr() );   // fixed as livox_ros_driver2, not frameId
+    EXPECT_DOUBLE_EQ( 0.5, imu.angular_velocity.z );
+    EXPECT_DOUBLE_EQ( 0.0, imu.angular_velocity.x );
+    EXPECT_DOUBLE_EQ( 1.0, imu.linear_acceleration.z );   // g, as livox_ros_driver2
+    EXPECT_DOUBLE_EQ( 1.0, imu.orientation.w );
+    EXPECT_DOUBLE_EQ( 0.0, imu.orientation_covariance[0] );   // as livox_ros_driver2
+    EXPECT_DOUBLE_EQ( 0.0, imu.angular_velocity_covariance[0] );
+    EXPECT_DOUBLE_EQ( 0.0, imu.linear_acceleration_covariance[0] );
+    EXPECT_DOUBLE_EQ( -0.25, h.imuEvents[1].angular_velocity.z );
+    EXPECT_DOUBLE_EQ( 0.5, h.imuEvents[1].linear_acceleration.z );
+
+    LidarMonitor_t m = h.Monitor();
+    EXPECT_EQ( 3U, m.imuSamplesReceived );
+    EXPECT_EQ( 3U, m.imuSamplesPublished );
+    EXPECT_EQ( 0U, m.imuSamplesDropped );
+
+    EXPECT_EQ( QC_STATUS_OK, h.lidar.Stop() );
+    EXPECT_EQ( QC_STATUS_OK, h.lidar.DeInitialize() );
+}
+
+/**
+ * @brief imuAccelInG false converts linear_acceleration from g to m/s^2
+ * @coverage LidarConfig.cpp imuAccelInG, LidarImpl.cpp OnImu
+ */
+TEST( NodeLidar, ImuAccelInMetres )
+{
+    LidarHarness h( 2U, 16U, 26U, 1U );
+    DataTree dt = MakeConfig();
+    dt.Set<bool>( "static.imuAccelInG", false );
+    dt.Set<uint32_t>( "static.imuBufferIds", std::vector<uint32_t>{ h.ImuId( 0 ) } );
+    ASSERT_EQ( QC_STATUS_OK, h.Initialize( dt ) );
+    ASSERT_EQ( QC_STATUS_OK, h.lidar.Start() );
+
+    h.pDrv->FeedImu( 5U * MS, 0.5f, 1.0f );
+    ASSERT_EQ( 1U, h.imuEvents.size() );
+    EXPECT_DOUBLE_EQ( 9.80665, h.imuEvents[0].linear_acceleration.z );
+    EXPECT_DOUBLE_EQ( 0.5, h.imuEvents[0].angular_velocity.z );   // rad/s either way
+
+    EXPECT_EQ( QC_STATUS_OK, h.lidar.Stop() );
+    EXPECT_EQ( QC_STATUS_OK, h.ReturnImu( &h.imus[0] ) );
+    EXPECT_EQ( QC_STATUS_OK, h.lidar.DeInitialize() );
+}
+
+/**
+ * @brief point clouds and IMU samples flow side by side, imuFrameId and host stamps apply
+ * @coverage LidarImpl.cpp, OnImu, StampNs and ProcessFrameDescriptor
+ */
+TEST( NodeLidar, ImuAndPoints )
+{
+    LidarHarness h( 2U, 16U, 26U, 1U );
+    DataTree dt = MakeConfig();
+    dt.Set<std::string>( "static.imuFrameId", "imu_link" );
+    dt.Set<std::string>( "static.timestampSource", "host" );
+    dt.Set<uint32_t>( "static.imuBufferIds", std::vector<uint32_t>{ h.ImuId( 0 ) } );
+    ASSERT_EQ( QC_STATUS_OK, h.Initialize( dt ) );
+    ASSERT_EQ( QC_STATUS_OK, h.lidar.Start() );
+    h.bAutoReturn = true;
+
+    uint64_t before = HostNowNs();
+    h.pDrv->Feed( 1000U * MS, { Pt( 1, 1, 1 ) } );
+    h.pDrv->FeedImu( 1005U * MS );
+    h.pDrv->Feed( 1100U * MS, {} );
+    uint64_t after = HostNowNs();
+
+    ASSERT_EQ( 1U, h.frames.size() );
+    ASSERT_EQ( 1U, h.imuEvents.size() );
+    EXPECT_EQ( 1U, h.frames[0].width );
+    EXPECT_STREQ( "imu_link", h.imuEvents[0].frameId.CStr() );
+    EXPECT_EQ( "livox_frame", h.frames[0].frameId );
+    EXPECT_LE( before, h.imuEvents[0].timestampNs );   // timestampSource host
+    EXPECT_GE( after, h.imuEvents[0].timestampNs );
+
+    EXPECT_EQ( QC_STATUS_OK, h.lidar.Stop() );
+    EXPECT_EQ( QC_STATUS_OK, h.lidar.DeInitialize() );
+}
+
+/**
+ * @brief an IMU sample is dropped while the consumer holds every IMU buffer
+ * @coverage LidarImpl.cpp, OnImu and ReturnImuLocked
+ */
+TEST( NodeLidar, ImuBufferHeld )
+{
+    LidarHarness h( 2U, 16U, 26U, 1U );
+    DataTree dt = MakeConfig();
+    dt.Set<uint32_t>( "static.imuBufferIds", std::vector<uint32_t>{ h.ImuId( 0 ) } );
+    ASSERT_EQ( QC_STATUS_OK, h.Initialize( dt ) );
+    ASSERT_EQ( QC_STATUS_OK, h.lidar.Start() );
+
+    h.pDrv->FeedImu( 5U * MS );
+    h.pDrv->FeedImu( 10U * MS );   // the only buffer is held
+    ASSERT_EQ( 1U, h.imuEvents.size() );
+    EXPECT_EQ( &h.imus[0], h.imuEventPtrs[0] );
+    EXPECT_EQ( 1U, h.Monitor().imuSamplesDropped );
+
+    EXPECT_EQ( QC_STATUS_OK, h.ReturnImu( &h.imus[0] ) );
+    EXPECT_EQ( QC_STATUS_ALREADY, h.ReturnImu( &h.imus[0] ) );
+    h.pDrv->FeedImu( 15U * MS );
+    EXPECT_EQ( 2U, h.imuEvents.size() );
+
+    // A copy of the descriptor is not the registered buffer.
+    ImuDescriptor_t copy( h.imus[0] );
+    NodeFrameDescriptor frameDesc( QC_NODE_LIDAR_IMU_BUFFER_ID + 1U );
+    (void) frameDesc.SetBuffer( QC_NODE_LIDAR_IMU_BUFFER_ID, copy );
+    EXPECT_EQ( QC_STATUS_INVALID_BUF, h.lidar.ProcessFrameDescriptor( frameDesc ) );
+
+    EXPECT_EQ( QC_STATUS_OK, h.lidar.Stop() );
+    EXPECT_EQ( QC_STATUS_OK, h.ReturnImu( &h.imus[0] ) );   // still accepted once stopped
     EXPECT_EQ( QC_STATUS_OK, h.lidar.DeInitialize() );
 }
 
@@ -761,7 +1115,7 @@ TEST( NodeLidar, FrameEndIgnoredInTimeMode )
 }
 
 /**
- * @brief (0,0,0) points are dropped by default and kept when disabled
+ * @brief (0,0,0) points are kept by default (as livox_ros_driver2) and dropped when enabled
  * @coverage LidarImpl.cpp, AppendPoints zero point filter
  */
 TEST( NodeLidar, ZeroPointFilter )
@@ -872,7 +1226,7 @@ TEST( NodeLidar, ReturnUnknownBuffer )
     ASSERT_EQ( QC_STATUS_OK, h.Initialize( MakeConfig() ) );
     ASSERT_EQ( QC_STATUS_OK, h.lidar.Start() );
 
-    HostCloud stranger( 16U );
+    HostCloud stranger( 26U );
     NodeFrameDescriptor frameDesc( 1 );
     (void) frameDesc.SetBuffer( QC_NODE_LIDAR_POINTS_BUFFER_ID, stranger.desc );
     EXPECT_EQ( QC_STATUS_INVALID_BUF, h.lidar.ProcessFrameDescriptor( frameDesc ) );

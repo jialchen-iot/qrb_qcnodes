@@ -44,3 +44,13 @@ target_link_libraries( QCNodeLidar PUBLIC QCNodeBase qrb_contracts::qrb_contract
 target_compile_options( QCNodeLidar PRIVATE -Wall )
 
 install( FILES ${QRB_LIDAR_HEADERS} DESTINATION include/QC/Node )
+
+# Add the Lidar sample to QCNodeSample so that it can be run by `qcrun ./bin/QCNodeSampleApp -t Lidar`.
+# QCNodeSample is defined later in the qcnode build (tests/sample), so defer the call. The path is
+# expanded here because variables in a deferred call are evaluated at the time it runs.
+#
+# OBJECT libraries are not transitive: whoever links QCNodeLidar into a shared
+# library or executable (libQCNode.so through the Yocto hook, the unit tests)
+# must link QCNodeLidarIface as well.
+get_filename_component( QRB_LIDAR_SAMPLE ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/sample/SampleLidar.cpp ABSOLUTE )
+cmake_language( EVAL CODE "cmake_language( DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL target_sources QCNodeSample PRIVATE ${QRB_LIDAR_SAMPLE} )" )

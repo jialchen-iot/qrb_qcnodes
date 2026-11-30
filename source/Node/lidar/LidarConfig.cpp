@@ -14,6 +14,13 @@ namespace
 constexpr uint32_t LIDAR_DEFAULT_FRAME_INTERVAL_MS = 100U;   // 10 Hz, as livox_ros_driver2
 constexpr uint32_t LIDAR_MIN_FRAME_INTERVAL_MS = 10U;
 constexpr uint32_t LIDAR_MAX_FRAME_INTERVAL_MS = 1000U;
+// Defaults reproduce livox_ros_driver2 1.2.8 (ROS 2) with its launch files.
+constexpr const char *LIDAR_DEFAULT_POINT_FORMAT = "livox_custom"; // xfer_format 1 (msg_MID360_launch)
+constexpr const char *LIDAR_DEFAULT_FRAME_ID = "livox_frame";     // frame_id of the launch files
+constexpr const char *LIDAR_DEFAULT_IMU_FRAME_ID = "livox_frame"; // hard-coded for /livox/imu
+constexpr const char *LIDAR_DEFAULT_TIMESTAMP_SOURCE = "auto";    // device time if synced, else host
+constexpr bool LIDAR_DEFAULT_FILTER_ZERO_POINTS = false;          // (0, 0, 0) points are kept
+constexpr bool LIDAR_DEFAULT_IMU_ACCEL_IN_G = true;               // acceleration copied in g
 
 QCLidarFrameMode_e ParseFrameMode( const std::string &mode )
 {
@@ -32,17 +39,13 @@ QCLidarFrameMode_e ParseFrameMode( const std::string &mode )
 QCLidarPointFormat_e ParsePointFormat( const std::string &format )
 {
     QCLidarPointFormat_e ret = QC_LIDAR_POINT_MAX;
-    if ( "xyzi" == format )
+    if ( "livox" == format )
     {
-        ret = QC_LIDAR_POINT_XYZI;
+        ret = QC_LIDAR_POINT_LIVOX;
     }
-    else if ( "xyzit" == format )
+    else if ( "livox_custom" == format )
     {
-        ret = QC_LIDAR_POINT_XYZIT;
-    }
-    else if ( "xyzirt" == format )
-    {
-        ret = QC_LIDAR_POINT_XYZIRT;
+        ret = QC_LIDAR_POINT_LIVOX_CUSTOM;
     }
     return ret;
 }
@@ -57,6 +60,10 @@ QCLidarTimestampSource_e ParseTimestampSource( const std::string &source )
     else if ( "sensor" == source )
     {
         ret = QC_LIDAR_TIMESTAMP_SENSOR;
+    }
+    else if ( "auto" == source )
+    {
+        ret = QC_LIDAR_TIMESTAMP_AUTO;
     }
     return ret;
 }
@@ -124,14 +131,14 @@ QCStatus_e LidarConfig::VerifyStaticConfig( DataTree &dt, std::string &errors )
         status = QC_STATUS_BAD_ARGUMENTS;
     }
 
-    cfg.pointFormat = ParsePointFormat( dt.Get<std::string>( "pointFormat", "xyzi" ) );
+    cfg.pointFormat = ParsePointFormat( dt.Get<std::string>( "pointFormat", LIDAR_DEFAULT_POINT_FORMAT ) );
     if ( QC_LIDAR_POINT_MAX == cfg.pointFormat )
     {
-        errors += "the pointFormat is not xyzi, xyzit or xyzirt, ";
+        errors += "the pointFormat is not livox_custom or livox, ";
         status = QC_STATUS_BAD_ARGUMENTS;
     }
 
-    cfg.frameId = dt.Get<std::string>( "frameId", "lidar" );
+    cfg.frameId = dt.Get<std::string>( "frameId", LIDAR_DEFAULT_FRAME_ID );
     if ( cfg.frameId.empty() || ( cfg.frameId.size() > QRB::Memory::QRB_FRAME_ID_MAX_LEN ) )
     {
         errors += "the frameId is empty or longer than " +
@@ -139,14 +146,14 @@ QCStatus_e LidarConfig::VerifyStaticConfig( DataTree &dt, std::string &errors )
         status = QC_STATUS_BAD_ARGUMENTS;
     }
 
-    cfg.timestampSource = ParseTimestampSource( dt.Get<std::string>( "timestampSource", "host" ) );
+    cfg.timestampSource = ParseTimestampSource( dt.Get<std::string>( "timestampSource", LIDAR_DEFAULT_TIMESTAMP_SOURCE ) );
     if ( QC_LIDAR_TIMESTAMP_MAX == cfg.timestampSource )
     {
-        errors += "the timestampSource is not host or sensor, ";
+        errors += "the timestampSource is not host, sensor or auto, ";
         status = QC_STATUS_BAD_ARGUMENTS;
     }
 
-    cfg.bFilterZeroPoints = dt.Get<bool>( "filterZeroPoints", true );
+    cfg.bFilterZeroPoints = dt.Get<bool>( "filterZeroPoints", LIDAR_DEFAULT_FILTER_ZERO_POINTS );
 
     cfg.bufferIds = dt.Get<uint32_t>( "bufferIds", std::vector<uint32_t>{} );
     if ( cfg.bufferIds.empty() )
@@ -154,6 +161,18 @@ QCStatus_e LidarConfig::VerifyStaticConfig( DataTree &dt, std::string &errors )
         errors += "the bufferIds is empty, ";
         status = QC_STATUS_BAD_ARGUMENTS;
     }
+
+    // livox_ros_driver2 stamps /livox/imu with "livox_frame", whatever frame_id is.
+    cfg.imuFrameId = dt.Get<std::string>( "imuFrameId", LIDAR_DEFAULT_IMU_FRAME_ID );
+    if ( cfg.imuFrameId.empty() || ( cfg.imuFrameId.size() > QRB::Memory::QRB_FRAME_ID_MAX_LEN ) )
+    {
+        errors += "the imuFrameId is empty or longer than " +
+                  std::to_string( QRB::Memory::QRB_FRAME_ID_MAX_LEN ) + ", ";
+        status = QC_STATUS_BAD_ARGUMENTS;
+    }
+
+    cfg.imuBufferIds = dt.Get<uint32_t>( "imuBufferIds", std::vector<uint32_t>{} );
+    cfg.bImuAccelInG = dt.Get<bool>( "imuAccelInG", LIDAR_DEFAULT_IMU_ACCEL_IN_G );
 
     if ( QC_STATUS_OK == status )
     {
@@ -194,11 +213,18 @@ QCStatus_e LidarConfig::GetOptions( std::string &options )
         dt.Set<std::string>( "driverConfig", "Driver specific object" );
         dt.Set<std::string>( "frameMode", "time | driver, default time" );
         dt.Set<std::string>( "frameIntervalMs", "Frame length in ms, 10..1000, default 100" );
-        dt.Set<std::string>( "pointFormat", "xyzi | xyzit | xyzirt, default xyzi" );
-        dt.Set<std::string>( "frameId", "Coordinate frame id, default lidar" );
-        dt.Set<std::string>( "timestampSource", "host | sensor, default host" );
-        dt.Set<std::string>( "filterZeroPoints", "Drop (0, 0, 0) points, default true" );
+        dt.Set<std::string>( "pointFormat", "livox_custom (xfer_format 1, CustomMsg) | livox (xfer_format 0, PointCloud2), default livox_custom" );
+        dt.Set<std::string>( "frameId", "Coordinate frame id, default livox_frame" );
+        dt.Set<std::string>( "timestampSource", "auto | sensor | host, default auto (as livox_ros_driver2)" );
+        dt.Set<std::string>( "filterZeroPoints", "Drop (0, 0, 0) points, default false (kept as livox_ros_driver2)" );
         dt.Set<std::string>( "bufferIds", "Indices of the output PointCloudDescriptor buffers" );
+        dt.Set<std::string>( "imuFrameId", "Coordinate frame id of the IMU, default livox_frame" );
+        dt.Set<std::string>( "imuBufferIds",
+                             "Indices of the output ImuDescriptor buffers, default none "
+                             "(IMU samples only counted)" );
+        dt.Set<std::string>( "imuAccelInG",
+                             "linear_acceleration in g as livox_ros_driver2, default true "
+                             "(false: m/s^2)" );
         m_options = dt.Dump();
     }
     options = m_options;

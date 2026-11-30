@@ -5,7 +5,9 @@
 
 #include "QC/Node/NodeFrameDescriptor.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <time.h>
 
 namespace QC
@@ -13,16 +15,20 @@ namespace QC
 namespace Node
 {
 
+using QRB::Memory::ImuDescriptor_t;
 using QRB::Memory::PointCloudDescriptor_t;
 using QRB::Memory::PointField_t;
 
 namespace
 {
 
-uint64_t MonotonicNowNs()
+/** @brief Standard gravity, m/s^2 per g. */
+constexpr double kStandardGravity = 9.80665;
+
+uint64_t HostNowNs()
 {
     struct timespec ts;
-    (void) clock_gettime( CLOCK_MONOTONIC, &ts );
+    (void) clock_gettime( CLOCK_REALTIME, &ts );
     return static_cast<uint64_t>( ts.tv_sec ) * 1000000000ULL + static_cast<uint64_t>( ts.tv_nsec );
 }
 
@@ -33,14 +39,11 @@ uint32_t QCLidarPointStep( QCLidarPointFormat_e format )
     uint32_t step = 0U;
     switch ( format )
     {
-        case QC_LIDAR_POINT_XYZI:
-            step = 16U;
+        case QC_LIDAR_POINT_LIVOX:
+            step = 26U;
             break;
-        case QC_LIDAR_POINT_XYZIT:
+        case QC_LIDAR_POINT_LIVOX_CUSTOM:
             step = 20U;
-            break;
-        case QC_LIDAR_POINT_XYZIRT:
-            step = 24U;
             break;
         default:
             break;
@@ -54,11 +57,12 @@ LidarImpl::LidarImpl( QCNodeID_t &nodeId, Logger &logger, Lidar::DriverFactory_t
       m_factory( std::move( factory ) ),
       m_state( QC_OBJECT_STATE_INITIAL ),
       m_frameMode( QC_LIDAR_FRAME_MODE_TIME ),
-      m_pointFormat( QC_LIDAR_POINT_XYZI ),
-      m_timestampSource( QC_LIDAR_TIMESTAMP_HOST ),
+      m_pointFormat( QC_LIDAR_POINT_LIVOX_CUSTOM ),
+      m_timestampSource( QC_LIDAR_TIMESTAMP_AUTO ),
       m_pointStep( 16U ),
       m_frameIntervalNs( 0U ),
-      m_bFilterZeroPoints( true ),
+      m_bFilterZeroPoints( false ),
+      m_imuAccelScale( 1.0 ),
       m_bFrameOpen( false ),
       m_curSlot( NO_SLOT ),
       m_frameStartNs( 0U ),
@@ -67,7 +71,10 @@ LidarImpl::LidarImpl( QCNodeID_t &nodeId, Logger &logger, Lidar::DriverFactory_t
       m_framesDropped( 0U ),
       m_pointsDropped( 0U ),
       m_deviceState( QC_LIDAR_DEVICE_UNKNOWN ),
-      m_deviceConfigErrors( 0U )
+      m_deviceConfigErrors( 0U ),
+      m_imuSamplesReceived( 0U ),
+      m_imuSamplesPublished( 0U ),
+      m_imuSamplesDropped( 0U )
 {}
 
 LidarImpl::~LidarImpl()
@@ -85,18 +92,29 @@ LidarImpl::~LidarImpl()
 void LidarImpl::SetLayout( PointCloudDescriptor_t &cloud ) const
 {
     uint32_t n = 0U;
-    cloud.fields[n++] = PointField_t( "x", 0U, QRB::Memory::POINT_FIELD_TYPE_FLOAT32 );
-    cloud.fields[n++] = PointField_t( "y", 4U, QRB::Memory::POINT_FIELD_TYPE_FLOAT32 );
-    cloud.fields[n++] = PointField_t( "z", 8U, QRB::Memory::POINT_FIELD_TYPE_FLOAT32 );
-    cloud.fields[n++] = PointField_t( "intensity", 12U, QRB::Memory::POINT_FIELD_TYPE_FLOAT32 );
-    if ( QC_LIDAR_POINT_XYZIT == m_pointFormat )
+    if ( QC_LIDAR_POINT_LIVOX_CUSTOM == m_pointFormat )
     {
-        cloud.fields[n++] = PointField_t( "time", 16U, QRB::Memory::POINT_FIELD_TYPE_FLOAT32 );
+        // livox_ros_driver2::msg::CustomPoint
+        cloud.fields[n++] = PointField_t( "offset_time", 0U, QRB::Memory::POINT_FIELD_TYPE_UINT32 );
+        cloud.fields[n++] = PointField_t( "x", 4U, QRB::Memory::POINT_FIELD_TYPE_FLOAT32 );
+        cloud.fields[n++] = PointField_t( "y", 8U, QRB::Memory::POINT_FIELD_TYPE_FLOAT32 );
+        cloud.fields[n++] = PointField_t( "z", 12U, QRB::Memory::POINT_FIELD_TYPE_FLOAT32 );
+        cloud.fields[n++] = PointField_t( "reflectivity", 16U, QRB::Memory::POINT_FIELD_TYPE_UINT8 );
+        cloud.fields[n++] = PointField_t( "tag", 17U, QRB::Memory::POINT_FIELD_TYPE_UINT8 );
+        cloud.fields[n++] = PointField_t( "line", 18U, QRB::Memory::POINT_FIELD_TYPE_UINT8 );
     }
-    else if ( QC_LIDAR_POINT_XYZIRT == m_pointFormat )
+    else
     {
-        cloud.fields[n++] = PointField_t( "ring", 16U, QRB::Memory::POINT_FIELD_TYPE_UINT16 );
-        cloud.fields[n++] = PointField_t( "time", 20U, QRB::Memory::POINT_FIELD_TYPE_FLOAT32 );
+        // livox_ros_driver2 PointCloud2 (LivoxPointXyzrtlt)
+        cloud.fields[n++] = PointField_t( "x", 0U, QRB::Memory::POINT_FIELD_TYPE_FLOAT32 );
+        cloud.fields[n++] = PointField_t( "y", 4U, QRB::Memory::POINT_FIELD_TYPE_FLOAT32 );
+        cloud.fields[n++] = PointField_t( "z", 8U, QRB::Memory::POINT_FIELD_TYPE_FLOAT32 );
+        cloud.fields[n++] =
+                PointField_t( "intensity", 12U, QRB::Memory::POINT_FIELD_TYPE_FLOAT32 );
+        cloud.fields[n++] = PointField_t( "tag", 16U, QRB::Memory::POINT_FIELD_TYPE_UINT8 );
+        cloud.fields[n++] = PointField_t( "line", 17U, QRB::Memory::POINT_FIELD_TYPE_UINT8 );
+        cloud.fields[n++] =
+                PointField_t( "timestamp", 18U, QRB::Memory::POINT_FIELD_TYPE_FLOAT64 );
     }
     cloud.numFields = n;
     cloud.isBigEndian = false;
@@ -181,6 +199,76 @@ QCStatus_e LidarImpl::RegisterBuffers(
     return status;
 }
 
+QCStatus_e LidarImpl::RegisterImuBuffers(
+        const LidarConfig_t &config,
+        std::vector<std::reference_wrapper<QCBufferDescriptorBase_t>> &buffers )
+{
+    QCStatus_e status = QC_STATUS_OK;
+
+    m_imuSlots.clear();
+    m_freeImuSlots.clear();
+    m_imuSlots.reserve( config.imuBufferIds.size() );
+
+    for ( uint32_t bufferId : config.imuBufferIds )
+    {
+        if ( bufferId >= buffers.size() )
+        {
+            QC_ERROR( "imuBufferId %u out of range, %zu buffers given", bufferId, buffers.size() );
+            status = QC_STATUS_OUT_OF_BOUND;
+            break;
+        }
+
+        // The sample lives in the descriptor itself, pBuf is not used.
+        ImuDescriptor_t *pImu = dynamic_cast<ImuDescriptor_t *>( &buffers[bufferId].get() );
+        if ( nullptr == pImu )
+        {
+            QC_ERROR( "buffer %u is not an ImuDescriptor", bufferId );
+            status = QC_STATUS_INVALID_BUF;
+            break;
+        }
+        for ( const ImuSlot_t &slot : m_imuSlots )
+        {
+            if ( slot.pImu == pImu )
+            {
+                QC_ERROR( "IMU buffer %u is listed twice", bufferId );
+                status = QC_STATUS_BAD_ARGUMENTS;
+                break;
+            }
+        }
+        if ( QC_STATUS_OK != status )
+        {
+            break;
+        }
+
+        ImuSlot_t slot;
+        slot.pImu = pImu;
+        slot.bFree = true;
+        m_imuSlots.push_back( slot );
+    }
+
+    if ( QC_STATUS_OK == status )
+    {
+        for ( size_t i = 0; i < m_imuSlots.size(); i++ )
+        {
+            (void) m_imuSlots[i].pImu->frameId.Assign( m_imuFrameId.c_str() );
+            m_freeImuSlots.push_back( static_cast<int32_t>( i ) );
+        }
+    }
+    else
+    {
+        m_imuSlots.clear();
+    }
+
+    return status;
+}
+
+uint64_t LidarImpl::StampNs( uint64_t sensorTimestampNs, bool bTimeSynced ) const
+{
+    bool bSensorClock = ( QC_LIDAR_TIMESTAMP_SENSOR == m_timestampSource ) ||
+                        ( ( QC_LIDAR_TIMESTAMP_AUTO == m_timestampSource ) && bTimeSynced );
+    return bSensorClock ? sensorTimestampNs : HostNowNs();
+}
+
 void LidarImpl::ReleaseDriver()
 {
     if ( nullptr != m_pDriver )
@@ -189,6 +277,7 @@ void LidarImpl::ReleaseDriver()
         m_pDriver->Uninit();
         m_pDriver->SetPacketCallback( nullptr );
         m_pDriver->SetEventCallback( nullptr );
+        m_pDriver->SetImuCallback( nullptr );
         m_pDriver.reset();
     }
 }
@@ -221,6 +310,8 @@ QCStatus_e LidarImpl::Initialize(
     m_frameIntervalNs = static_cast<uint64_t>( config.frameIntervalMs ) * 1000000U;
     m_bFilterZeroPoints = config.bFilterZeroPoints;
     m_frameId = config.frameId;
+    m_imuFrameId = config.imuFrameId;
+    m_imuAccelScale = config.bImuAccelInG ? 1.0 : kStandardGravity;
     m_bFrameOpen = false;
     m_curSlot = NO_SLOT;
     m_packetsReceived = 0U;
@@ -229,6 +320,9 @@ QCStatus_e LidarImpl::Initialize(
     m_pointsDropped = 0U;
     m_deviceState = QC_LIDAR_DEVICE_UNKNOWN;
     m_deviceConfigErrors = 0U;
+    m_imuSamplesReceived = 0U;
+    m_imuSamplesPublished = 0U;
+    m_imuSamplesDropped = 0U;
 
     if ( m_factory )
     {
@@ -255,12 +349,19 @@ QCStatus_e LidarImpl::Initialize(
 
     if ( QC_STATUS_OK == status )
     {
+        status = RegisterImuBuffers( config, buffers );
+    }
+
+    if ( QC_STATUS_OK == status )
+    {
         m_pDriver->SetPacketCallback(
                 [this]( const Library::LidarPacket_t &packet ) { OnPacket( packet ); } );
         m_pDriver->SetEventCallback(
                 [this]( Library::LidarDriverEvent_e event, const char *detail ) {
                     OnDriverEvent( event, detail );
                 } );
+        m_pDriver->SetImuCallback(
+                [this]( const Library::LidarImuSample_t &sample ) { OnImu( sample ); } );
         status = m_pDriver->Init( config.driverConfig, errors );
         if ( QC_STATUS_OK != status )
         {
@@ -272,14 +373,16 @@ QCStatus_e LidarImpl::Initialize(
     if ( QC_STATUS_OK == status )
     {
         m_state = QC_OBJECT_STATE_READY;
-        QC_INFO( "Lidar initialized: driver %s, %zu output buffers, %u ms frames",
-                 config.driver.c_str(), m_slots.size(), config.frameIntervalMs );
+        QC_INFO( "Lidar initialized: driver %s, %zu output buffers, %zu IMU buffers, %u ms frames",
+                 config.driver.c_str(), m_slots.size(), m_imuSlots.size(), config.frameIntervalMs );
     }
     else
     {
         ReleaseDriver();
         m_slots.clear();
         m_freeSlots.clear();
+        m_imuSlots.clear();
+        m_freeImuSlots.clear();
         m_callback = nullptr;
         m_state = QC_OBJECT_STATE_INITIAL;
     }
@@ -356,6 +459,8 @@ QCStatus_e LidarImpl::DeInitialize()
         std::lock_guard<std::mutex> lock( m_lock );
         m_slots.clear();
         m_freeSlots.clear();
+        m_imuSlots.clear();
+        m_freeImuSlots.clear();
         m_bFrameOpen = false;
         m_curSlot = NO_SLOT;
     }
@@ -377,9 +482,29 @@ QCStatus_e LidarImpl::ProcessFrameDescriptor( QCFrameDescriptorNodeIfs &frameDes
         return QC_STATUS_BAD_STATE;
     }
 
-    QCBufferDescriptorBase_t &bufDesc = frameDesc.GetBuffer( QC_NODE_LIDAR_POINTS_BUFFER_ID );
+    // A frame descriptor carries a point cloud or an IMU sample, as published.
+    QCBufferDescriptorBase_t &cloudDesc = frameDesc.GetBuffer( QC_NODE_LIDAR_POINTS_BUFFER_ID );
+    QCBufferDescriptorBase_t &imuDesc = frameDesc.GetBuffer( QC_NODE_LIDAR_IMU_BUFFER_ID );
 
     std::lock_guard<std::mutex> lock( m_lock );
+    status = ReturnCloudLocked( cloudDesc );
+    if ( QC_STATUS_INVALID_BUF == status )
+    {
+        status = ReturnImuLocked( imuDesc );
+    }
+
+    if ( QC_STATUS_INVALID_BUF == status )
+    {
+        QC_ERROR( "buffer %p was not registered at Initialize()", cloudDesc.pBuf );
+    }
+
+    return status;
+}
+
+QCStatus_e LidarImpl::ReturnCloudLocked( QCBufferDescriptorBase_t &bufDesc )
+{
+    QCStatus_e status = QC_STATUS_INVALID_BUF;
+
     for ( size_t i = 0; i < m_slots.size(); i++ )
     {
         if ( ( nullptr != bufDesc.pBuf ) && ( m_slots[i].pCloud->pBuf == bufDesc.pBuf ) )
@@ -398,9 +523,32 @@ QCStatus_e LidarImpl::ProcessFrameDescriptor( QCFrameDescriptorNodeIfs &frameDes
         }
     }
 
-    if ( QC_STATUS_INVALID_BUF == status )
+    return status;
+}
+
+QCStatus_e LidarImpl::ReturnImuLocked( QCBufferDescriptorBase_t &bufDesc )
+{
+    QCStatus_e status = QC_STATUS_INVALID_BUF;
+
+    // IMU descriptors carry no data buffer, they are matched by address.
+    for ( size_t i = 0; i < m_imuSlots.size(); i++ )
     {
-        QC_ERROR( "buffer %p was not registered at Initialize()", bufDesc.pBuf );
+        ImuSlot_t &slot = m_imuSlots[i];
+        if ( static_cast<QCBufferDescriptorBase_t *>( slot.pImu ) == &bufDesc )
+        {
+            if ( slot.bFree )
+            {
+                QC_ERROR( "IMU buffer %zu is not held by the consumer", i );
+                status = QC_STATUS_ALREADY;
+            }
+            else
+            {
+                slot.bFree = true;
+                m_freeImuSlots.push_back( static_cast<int32_t>( i ) );
+                status = QC_STATUS_OK;
+            }
+            break;
+        }
     }
 
     return status;
@@ -415,6 +563,84 @@ void LidarImpl::GetMonitorData( LidarMonitor_t &data )
     data.pointsDropped = m_pointsDropped;
     data.deviceState = m_deviceState.load();
     data.deviceConfigErrors = m_deviceConfigErrors.load();
+    data.imuSamplesReceived = m_imuSamplesReceived.load();
+    data.imuSamplesPublished = m_imuSamplesPublished;
+    data.imuSamplesDropped = m_imuSamplesDropped;
+}
+
+void LidarImpl::OnImu( const Library::LidarImuSample_t &sample )
+{
+    int32_t slotIdx = NO_SLOT;
+
+    if ( QC_OBJECT_STATE_RUNNING != m_state )
+    {
+        return;
+    }
+    m_imuSamplesReceived++;
+    if ( m_imuSlots.empty() )
+    {
+        return;   // no imuBufferIds: counted only
+    }
+
+    {
+        std::lock_guard<std::mutex> lock( m_lock );
+        if ( m_freeImuSlots.empty() )
+        {
+            m_imuSamplesDropped++;
+            return;
+        }
+        slotIdx = m_freeImuSlots.front();
+        m_freeImuSlots.pop_front();
+
+        ImuSlot_t &slot = m_imuSlots[slotIdx];
+        ImuDescriptor_t &imu = *slot.pImu;
+        slot.bFree = false;
+
+        imu.timestampNs = StampNs( sample.timestampNs, sample.bTimeSynced );
+        (void) imu.frameId.Assign( m_imuFrameId.c_str() );
+        // No orientation estimate: identity and all-zero covariance, as livox_ros_driver2.
+        imu.orientation = QRB::Memory::Quaternion_t();
+        std::fill( std::begin( imu.orientation_covariance ),
+                   std::end( imu.orientation_covariance ), 0.0 );
+        imu.angular_velocity.x = static_cast<double>( sample.gyroX );   // rad/s
+        imu.angular_velocity.y = static_cast<double>( sample.gyroY );
+        imu.angular_velocity.z = static_cast<double>( sample.gyroZ );
+        // The driver reports g; kept in g (imuAccelInG, default), else m/s^2.
+        imu.linear_acceleration.x = static_cast<double>( sample.accX ) * m_imuAccelScale;
+        imu.linear_acceleration.y = static_cast<double>( sample.accY ) * m_imuAccelScale;
+        imu.linear_acceleration.z = static_cast<double>( sample.accZ ) * m_imuAccelScale;
+        // Covariances all zero, as livox_ros_driver2.
+        std::fill( std::begin( imu.angular_velocity_covariance ),
+                   std::end( imu.angular_velocity_covariance ), 0.0 );
+        std::fill( std::begin( imu.linear_acceleration_covariance ),
+                   std::end( imu.linear_acceleration_covariance ), 0.0 );
+    }
+
+    PublishImu( slotIdx );
+}
+
+void LidarImpl::PublishImu( int32_t slotIdx )
+{
+    NodeFrameDescriptor frameDesc( QC_NODE_LIDAR_IMU_BUFFER_ID + 1U );
+    ImuSlot_t &slot = m_imuSlots[slotIdx];
+
+    if ( QC_OBJECT_STATE_RUNNING != m_state )
+    {
+        std::lock_guard<std::mutex> lock( m_lock );
+        slot.bFree = true;
+        m_freeImuSlots.push_back( slotIdx );
+        return;
+    }
+
+    (void) frameDesc.SetBuffer( QC_NODE_LIDAR_IMU_BUFFER_ID, *slot.pImu );
+
+    {
+        std::lock_guard<std::mutex> lock( m_lock );
+        m_imuSamplesPublished++;
+    }
+
+    QCNodeEventInfo_t info( frameDesc, m_nodeId, QC_STATUS_OK, m_state.load() );
+    m_callback( info );
 }
 
 void LidarImpl::OnDriverEvent( Library::LidarDriverEvent_e event, const char *detail )
@@ -481,7 +707,7 @@ void LidarImpl::OnPacket( const Library::LidarPacket_t &packet )
         }
         if ( !m_bFrameOpen )
         {
-            OpenFrame( packet.timestampNs );
+            OpenFrame( packet.timestampNs, packet.bTimeSynced );
         }
         AppendPoints( packet );
         if ( ( QC_LIDAR_FRAME_MODE_DRIVER == m_frameMode ) && packet.bFrameEnd )
@@ -496,7 +722,7 @@ void LidarImpl::OnPacket( const Library::LidarPacket_t &packet )
     }
 }
 
-void LidarImpl::OpenFrame( uint64_t sensorTimestampNs )
+void LidarImpl::OpenFrame( uint64_t sensorTimestampNs, bool bTimeSynced )
 {
     m_bFrameOpen = true;
     m_frameStartNs = sensorTimestampNs;
@@ -515,9 +741,7 @@ void LidarImpl::OpenFrame( uint64_t sensorTimestampNs )
     OutputSlot_t &slot = m_slots[m_curSlot];
     slot.bFree = false;
     slot.numPoints = 0U;
-    slot.pCloud->timestampNs = ( QC_LIDAR_TIMESTAMP_SENSOR == m_timestampSource )
-                                       ? sensorTimestampNs
-                                       : MonotonicNowNs();
+    slot.pCloud->timestampNs = StampNs( sensorTimestampNs, bTimeSynced );
 }
 
 void LidarImpl::AppendPoints( const Library::LidarPacket_t &packet )
@@ -545,26 +769,34 @@ void LidarImpl::AppendPoints( const Library::LidarPacket_t &packet )
         }
 
         uint8_t *pRow = pOut + static_cast<size_t>( slot.numPoints ) * m_pointStep;
-        float xyzi[4] = { pt.x, pt.y, pt.z, pt.intensity };
-        std::memcpy( pRow, xyzi, sizeof( xyzi ) );
 
-        if ( QC_LIDAR_POINT_XYZI != m_pointFormat )
+        if ( QC_LIDAR_POINT_LIVOX_CUSTOM == m_pointFormat )
         {
-            // packet.timestampNs >= m_frameStartNs, OnPacket() closes the frame otherwise.
-            uint64_t tNs = ( packet.timestampNs - m_frameStartNs ) + pt.offsetNs;
-            float t = static_cast<float>( static_cast<double>( tNs ) * 1e-9 );
-            if ( QC_LIDAR_POINT_XYZIT == m_pointFormat )
-            {
-                std::memcpy( pRow + 16, &t, sizeof( t ) );
-            }
-            else
-            {
-                const uint16_t pad = 0U;
-                std::memcpy( pRow + 16, &pt.ring, sizeof( pt.ring ) );
-                std::memcpy( pRow + 18, &pad, sizeof( pad ) );
-                std::memcpy( pRow + 20, &t, sizeof( t ) );
-            }
+            // CustomPoint: offset_time in ns after the first point (CustomMsg::timebase).
+            // A frame is at most 1 s long, so it fits in uint32.
+            uint32_t offsetTime = static_cast<uint32_t>(
+                    ( packet.timestampNs - m_frameStartNs ) + pt.offsetNs );
+            float xyz[3] = { pt.x, pt.y, pt.z };
+            float r = std::min( std::max( pt.intensity, 0.0f ), 255.0f );
+            uint8_t rtl[4] = { static_cast<uint8_t>( r ), pt.tag, static_cast<uint8_t>( pt.ring ),
+                               0U };
+            std::memcpy( pRow, &offsetTime, sizeof( offsetTime ) );
+            std::memcpy( pRow + 4, xyz, sizeof( xyz ) );
+            std::memcpy( pRow + 16, rtl, sizeof( rtl ) );
+            slot.numPoints++;
+            continue;
         }
+
+        // livox: x, y, z, intensity, tag, line and the absolute point time in ns on the
+        // frame clock, as livox_ros_driver2 "timestamp".
+        // packet.timestampNs >= m_frameStartNs, OnPacket() closes the frame otherwise.
+        uint64_t tNs = ( packet.timestampNs - m_frameStartNs ) + pt.offsetNs;
+        float xyzi[4] = { pt.x, pt.y, pt.z, pt.intensity };
+        uint8_t tagLine[2] = { pt.tag, static_cast<uint8_t>( pt.ring ) };
+        double ts = static_cast<double>( slot.pCloud->timestampNs + tNs );
+        std::memcpy( pRow, xyzi, sizeof( xyzi ) );
+        std::memcpy( pRow + 16, tagLine, sizeof( tagLine ) );
+        std::memcpy( pRow + 18, &ts, sizeof( ts ) );
         slot.numPoints++;
     }
 }

@@ -29,6 +29,10 @@ QCStatus_e LidarMonitoring::GetOptions( std::string &options )
     dt.Set<std::string>( "pointsDropped", "Points dropped, a frame overflowed its buffer" );
     dt.Set<std::string>( "deviceState", "0 unknown, 1 connected, 2 streaming, 3 config failed" );
     dt.Set<std::string>( "deviceConfigErrors", "Device configuration failures" );
+    dt.Set<std::string>( "imuSamplesReceived", "Built-in IMU samples received while running" );
+    dt.Set<std::string>( "imuSamplesPublished", "IMU samples published" );
+    dt.Set<std::string>( "imuSamplesDropped",
+                         "IMU samples lost because the consumer held every IMU buffer" );
     options = dt.Dump();
     return QC_STATUS_OK;
 }
