@@ -52,9 +52,3 @@ target_link_libraries( QCNodeImu PUBLIC QCNodeBase qrb_contracts::qrb_contracts 
 target_compile_options( QCNodeImu PRIVATE -Wall )
 
 install( FILES ${QRB_IMU_HEADERS} DESTINATION include/QC/Node )
-
-# Add the IMU sample to QCNodeSample so that it can be run by `qcrun ./bin/QCNodeSampleApp -t Imu`.
-# QCNodeSample is defined later in the qcnode build (tests/sample), so defer the call. The path is
-# expanded here because variables in a deferred call are evaluated at the time it runs.
-get_filename_component( QRB_IMU_SAMPLE ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/sample/SampleImu.cpp ABSOLUTE )
-cmake_language( EVAL CODE "cmake_language( DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL target_sources QCNodeSample PRIVATE ${QRB_IMU_SAMPLE} )" )

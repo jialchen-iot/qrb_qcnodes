@@ -77,10 +77,3 @@ if( REALSENSE_ALLOW_SHLIB_UNDEFINED )
 endif()
 
 install( FILES ${QRB_REALSENSE_HEADERS} DESTINATION include/QC/Node )
-
-# Add the RealSense sample to QCNodeSample so that it can be run by
-# `qcrun ./bin/QCNodeSampleApp -t RealSense`. QCNodeSample is defined later in the qcnode build
-# (tests/sample), so defer the call. The path is expanded here because variables in a deferred call
-# are evaluated at the time it runs.
-get_filename_component( QRB_REALSENSE_SAMPLE ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/sample/SampleRealSense.cpp ABSOLUTE )
-cmake_language( EVAL CODE "cmake_language( DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL target_sources QCNodeSample PRIVATE ${QRB_REALSENSE_SAMPLE} )" )

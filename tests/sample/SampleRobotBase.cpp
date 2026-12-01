@@ -17,8 +17,11 @@
  * the constant command linear_x / linear_y / angular_z every 1 / cmd_rate second, or none when
  * they are all 0.
  *
- * With <output>_topic, for odom, tf, battery_state or any driver output name, it publishes that
- * output there, as a RobotBaseFrameRef_t, for another sample to consume. With no copy: the message
+ * It publishes every output on <output>_topic, for odom, tf, battery_state or any driver output
+ * name, as a RobotBaseFrameRef_t, for another sample to consume. The default topics are
+ * /base/cmd_vel, /base/odom, /base/tf, /base/battery_state and, for agilex_ranger,
+ * /base/system_state, /base/motion_state and /base/actuator_state; set <output>_topic to change
+ * one, or to the empty string to turn it off. With no copy: the message
  * holds the frame buffer of the node through a std::shared_ptr, whose deleter returns the frame
  * buffer to the node once the sample and every subscriber are done with it (see qcnode
  * docs/sample-buffer-life-cycle-management.md). A slow subscriber holds frame buffers; once it
@@ -26,21 +29,23 @@
  *
  * Attributes:
  *   driver         : (optional) driver.type, default agilex_ranger
- *   driver_config  : (optional) the driver object as JSON, e.g.
- *                    {"port_name":"can0","robot_model":"ranger_mini_v2"}; or @file to read it
- *                    from a file. driver, if given, overrides its type.
+ *   driver_config  : (optional) the driver object as JSON, or @file to read it from a file,
+ *                    default {"port_name":"can0","robot_model":"ranger_mini_v3"}. It replaces the
+ *                    default as a whole: give every driver parameter you need. driver, if given,
+ *                    overrides its type.
  *   odom_frame, base_frame, update_rate, publish_odom_tf, stamp_clock, cmd_vel_timeout_ms:
  *                    (optional) the node parameters, see QC/Node/RobotBase.hpp
  *   buffer_depth   : (optional) buffers of each output, that is how many state updates can be
  *                    held at once by the sample and its subscribers, default 4
  *   log_level      : (optional) node log level: VERBOSE, DEBUG, INFO, WARN, ERROR (default)
- *   cmd_vel_topic  : (optional) the topic of the velocity commands to pass to the node
+ *   cmd_vel_topic  : (optional) the topic of the velocity commands to pass to the node, default
+ *                    /base/cmd_vel; empty to take none (the constant command is sent instead)
  *   linear_x       : (optional) constant command linear.x in m/s, default 0
  *   linear_y       : (optional) constant command linear.y in m/s, default 0
  *   angular_z      : (optional) constant command angular.z in rad/s, default 0
  *   cmd_rate       : (optional) constant command rate in Hz, default 20
  *   print_interval : (optional) print every that many updates, 0 for never, default 50
- *   <output>_topic : (optional) the topic to publish an output on, see above
+ *   <output>_topic : (optional) the topic to publish an output on, empty for none, see above
  */
 
 #include "QC/Node/RobotBase.hpp"
@@ -58,6 +63,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -189,7 +195,8 @@ private:
 
 QCStatus_e SampleRobotBase::MakeNodeConfig( SampleConfig_t &config, std::string &nodeConfig )
 {
-    std::string driverJson = Get( config, "driver_config", "{}" );
+    std::string driverJson = Get( config, "driver_config",
+                                  R"({"port_name":"can0","robot_model":"ranger_mini_v3"})" );
     if ( ( false == driverJson.empty() ) && ( '@' == driverJson[0] ) )
     {
         std::ifstream in( driverJson.substr( 1 ) );
@@ -267,8 +274,8 @@ QCStatus_e SampleRobotBase::CreateOutputBuffers( DataTree &outputBuffers )
         {
             types += ( types.empty() ? "" : ", " ) + type;
         }
-        printf( "%s: unknown driver %s, drivers built in: %s\n", m_name.c_str(),
-                m_driverType.c_str(), types.empty() ? "none" : types.c_str() );
+        QC_ERROR( "unknown driver %s, drivers built in: %s", m_driverType.c_str(),
+                  types.empty() ? "none" : types.c_str() );
         return QC_STATUS_BAD_ARGUMENTS;
     }
     m_extraNames = driver->GetExtraOutputNames();
@@ -353,7 +360,7 @@ QCStatus_e SampleRobotBase::Init( std::string name, SampleConfig_t &config )
 
     if ( QC_STATUS_OK == ret )
     {
-        m_cmdVelTopic = Get( config, "cmd_vel_topic", "" );
+        m_cmdVelTopic = Get( config, "cmd_vel_topic", "/base/cmd_vel" );
         m_constantCmd.linear.x = Get( config, "linear_x", 0.0f );
         m_constantCmd.linear.y = Get( config, "linear_y", 0.0f );
         m_constantCmd.angular.z = Get( config, "angular_z", 0.0f );
@@ -406,33 +413,52 @@ QCStatus_e SampleRobotBase::Init( std::string name, SampleConfig_t &config )
             {
                 types += ( types.empty() ? "" : ", " ) + type;
             }
-            printf( "%s: Initialize failed: %d with %s\n  drivers built in: %s\n", m_name.c_str(),
-                    ret, nodeConfig.c_str(), types.empty() ? "none" : types.c_str() );
+            QC_ERROR( "Initialize failed: %d with %s, drivers built in: %s", ret,
+                      nodeConfig.c_str(), types.empty() ? "none" : types.c_str() );
         }
     }
 
     if ( QC_STATUS_OK == ret )
     {
-        // The topics of the outputs the configuration asks for. The slots are read back from the
-        // first frame, by the descriptor names.
+        // The topic of every output: the default, or what the configuration says, none if empty.
+        // The slots are read back from the first frame, by the descriptor names.
+        std::map<std::string, std::string> topics = {
+                { "odom", "/base/odom" },
+                { "tf", "/base/tf" },
+                { "battery_state", "/base/battery_state" },
+        };
+        for ( const std::string &extra : m_extraNames )
+        {
+            topics[extra] = "/base/" + extra;
+        }
+        const std::string suffix = "_topic";
         for ( const auto &entry : config )
         {
-            const std::string suffix = "_topic";
             const std::string &key = entry.first;
             if ( ( key != "cmd_vel_topic" ) && ( key.size() > suffix.size() ) &&
                  ( 0 == key.compare( key.size() - suffix.size(), suffix.size(), suffix ) ) )
             {
-                OutputTopic_t topic;
-                topic.name = key.substr( 0, key.size() - suffix.size() );
-                topic.bufferId = UINT32_MAX;
-                topic.pub = std::make_unique<DataPublisher<RobotBaseFrameRef_t>>();
-                ret = topic.pub->Init( name, entry.second );
-                if ( QC_STATUS_OK != ret )
-                {
-                    break;
-                }
-                m_topics.push_back( std::move( topic ) );
+                topics[key.substr( 0, key.size() - suffix.size() )] = entry.second;
             }
+        }
+        for ( const auto &entry : topics )
+        {
+            // tf is an output only with publish_odom_tf: its default topic is not an error.
+            bool bDefault = ( 0 == config.count( entry.first + suffix ) );
+            if ( entry.second.empty() || ( bDefault && ( "tf" == entry.first ) && !m_bTf ) )
+            {
+                continue;
+            }
+            OutputTopic_t topic;
+            topic.name = entry.first;
+            topic.bufferId = UINT32_MAX;
+            topic.pub = std::make_unique<DataPublisher<RobotBaseFrameRef_t>>();
+            ret = topic.pub->Init( name, entry.second );
+            if ( QC_STATUS_OK != ret )
+            {
+                break;
+            }
+            m_topics.push_back( std::move( topic ) );
         }
     }
 
@@ -506,28 +532,34 @@ void SampleRobotBase::PrintState( QCFrameDescriptorNodeIfs &frameDesc )
     const QRB::Memory::Pose_t &pose = pOdom->poseWithCovariance.pose;
     const QRB::Memory::Twist_t &twist = pOdom->twistWithCovariance.twist;
     double yaw = 2.0 * std::atan2( pose.orientation.z, pose.orientation.w );
-    printf( "%s: update %llu, odom (%.3f, %.3f, %.3f rad), twist (%.3f, %.3f, %.3f)",
-            m_name.c_str(), (unsigned long long) m_updates.load(), pose.position.x, pose.position.y,
-            yaw, twist.linear.x, twist.linear.y, twist.angular.z );
+
+    // One line, logged once: the logger adds the line break and logs per call.
+    char line[256];
+    int len = snprintf( line, sizeof( line ),
+                        "update %llu, odom (%.3f, %.3f, %.3f rad), twist (%.3f, %.3f, %.3f)",
+                        (unsigned long long) m_updates.load(), pose.position.x, pose.position.y,
+                        yaw, twist.linear.x, twist.linear.y, twist.angular.z );
 
     auto *pBattery = dynamic_cast<QRB::Memory::BatteryStateDescriptor_t *>(
             &frameDesc.GetBuffer( ROBOT_BASE_BUFFER_BATTERY_STATE ) );
-    if ( nullptr != pBattery )
+    if ( ( nullptr != pBattery ) && ( len > 0 ) && ( static_cast<size_t>( len ) < sizeof( line ) ) )
     {
-        printf( ", battery %.2f V %.0f%%", pBattery->state.voltage, pBattery->state.percentage );
+        len += snprintf( line + len, sizeof( line ) - len, ", battery %.2f V %.0f%%",
+                         pBattery->state.voltage, pBattery->state.percentage );
     }
 
     // The driver outputs, by name, from the first driver id on.
-    for ( uint32_t id = ROBOT_BASE_BUFFER_COMMON_MAX; id < 256; id++ )
+    for ( uint32_t id = ROBOT_BASE_BUFFER_COMMON_MAX;
+          ( id < 256 ) && ( len > 0 ) && ( static_cast<size_t>( len ) < sizeof( line ) ); id++ )
     {
         Memory::QCBufferDescriptorBase_t &desc = frameDesc.GetBuffer( id );
         if ( QC_BUFFER_TYPE_MAX == desc.type )
         {
             break;
         }
-        printf( ", %s@%u", desc.name.CStr(), id );
+        len += snprintf( line + len, sizeof( line ) - len, ", %s@%u", desc.name.CStr(), id );
     }
-    printf( "\n" );
+    QC_INFO( "%s", line );
 }
 
 QCStatus_e SampleRobotBase::SendCmdVel( QRB::Memory::TwistDescriptor_t &cmdVel )
@@ -609,14 +641,14 @@ QCStatus_e SampleRobotBase::Stop()
         uint32_t size = sizeof( monitor );
         if ( QC_STATUS_OK == m_node->GetMonitoringIfs().Place( &monitor, size ) )
         {
-            printf( "%s: %llu updates, %llu velocity commands, %llu timeouts, %llu overruns, "
-                    "%llu without a free frame buffer, %llu errors\n",
-                    m_name.c_str(), (unsigned long long) monitor.updateCount,
-                    (unsigned long long) monitor.cmdVelCount,
-                    (unsigned long long) monitor.cmdVelTimeouts,
-                    (unsigned long long) monitor.overrunCount,
-                    (unsigned long long) monitor.noBufferCount,
-                    (unsigned long long) ( m_errors.load() + m_pool->errors.load() ) );
+            QC_INFO( "%llu updates, %llu velocity commands, %llu timeouts, %llu overruns, "
+                     "%llu without a free frame buffer, %llu errors",
+                     (unsigned long long) monitor.updateCount,
+                     (unsigned long long) monitor.cmdVelCount,
+                     (unsigned long long) monitor.cmdVelTimeouts,
+                     (unsigned long long) monitor.overrunCount,
+                     (unsigned long long) monitor.noBufferCount,
+                     (unsigned long long) ( m_errors.load() + m_pool->errors.load() ) );
         }
         if ( ( 0 != m_errors ) || ( 0 != m_pool->errors ) )
         {

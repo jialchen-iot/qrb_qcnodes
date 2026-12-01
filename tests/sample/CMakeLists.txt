@@ -1,8 +1,23 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause-Clear
 
-# Scaffolding placeholder: no sources yet.
-#
-# The sample application builds a graph from these nodes and runs it. It is the
-# reference for how the nodes are meant to be configured and wired together,
-# and doubles as a manual smoke test on target.
+set( QRB_QCNODES_SAMPLES
+    SampleDemo.cpp
+    SampleRealSense.cpp
+    SampleRobotBase.cpp
+    SampleRobotBaseControl.cpp
+    SampleMsgRecorder.cpp
+)
+
+if( TARGET QCNodeImu )
+    list( APPEND QRB_QCNODES_SAMPLES SampleImu.cpp )
+endif()
+
+# QCNodeSample is defined later in the qcnode build (tests/sample), so the call is deferred.
+set( _samples "" )
+foreach( _source ${QRB_QCNODES_SAMPLES} )
+    get_filename_component( _path ${CMAKE_CURRENT_SOURCE_DIR}/${_source} ABSOLUTE )
+    string( APPEND _samples " ${_path}" )
+endforeach()
+cmake_language( EVAL CODE
+    "cmake_language( DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL target_sources QCNodeSample PRIVATE${_samples} )" )
