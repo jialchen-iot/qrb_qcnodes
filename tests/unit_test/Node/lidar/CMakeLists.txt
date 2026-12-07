@@ -12,8 +12,13 @@ if( NOT TARGET QCNodeLidar )
     return()
 endif()
 
+if( NOT DEFINED QRB_QCNODES_ROOT )
+    get_filename_component( QRB_QCNODES_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../../.. ABSOLUTE )
+endif()
+
+# ILidarDriver.hpp and qrb_contracts come in through the PUBLIC links of QCNodeLidar;
+# Mock/FakeLidarDriver.hpp is found relative to gtest_NodeLidar.cpp.
 set( HEADERS_DIR ${QRB_QCNODES_ROOT}/include            # this repository's public headers
-                 ${QRB_QCNODES_ROOT}/source/Node/lidar  # the node's private headers, LidarImpl.hpp
                  ${PROJECT_SOURCE_DIR}/tests/utils      # QCNodeTestUtils: md5_utils.hpp, accuracy.hpp
 )
 

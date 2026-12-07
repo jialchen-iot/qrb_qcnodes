@@ -13,6 +13,10 @@ if( TARGET QCNodeImu )
     list( APPEND QRB_QCNODES_SAMPLES SampleImu.cpp )
 endif()
 
+if( TARGET QCNodeLidar )
+    list( APPEND QRB_QCNODES_SAMPLES SampleLidar.cpp )
+endif()
+
 # QCNodeSample is defined later in the qcnode build (tests/sample), so the call is deferred.
 set( _samples "" )
 foreach( _source ${QRB_QCNODES_SAMPLES} )

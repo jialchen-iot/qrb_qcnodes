@@ -17,4 +17,5 @@ endif()
 #
 # XsensIface, the Xsens MTi interface the IMU node wraps, is not added here: it
 # builds only inside a QcNode tree and needs the Xsens Device API (XSPUBLIC_ROOT),
-# so source/Node/imu adds it. The interface of the Lidar node is not decided yet.
+# so source/Node/imu adds it. LidarIface, the driver interface of the Lidar
+# node, is added by source/Node/lidar for the same reason.

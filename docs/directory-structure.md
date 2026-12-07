@@ -21,6 +21,7 @@ qrb_qcnodes/
 ├── source/
 │   ├── Common/                  Shared implementation not tied to any node
 │   ├── Library/                 Wrappers over sensor and platform interfaces
+│   │   ├── LidarIface/             Vendor-neutral lidar driver interface of the Lidar node
 │   │   ├── RobotBaseAgilexRanger/  RobotBase driver: AgileX Ranger, over the ugv_sdk
 │   │   └── XsensIface/             Xsens MTi sensor interface of the IMU node, over XDA
 │   └── Node/
@@ -133,6 +134,9 @@ the `CMakeLists.txt` of its parent.
 - `tests/sample/` — a sample application that builds a graph from these nodes
   and runs it. This is the reference for how the nodes are meant to be
   configured and wired together, and doubles as a manual smoke test on target.
+  `tests/sample/CMakeLists.txt` adds `SampleLidar.cpp` to qcnode's
+  `QCNodeSample` when `QCNodeLidar` is built; run it with
+  `qcrun QCNodeSampleApp -t Lidar`.
 - `tests/unit_test/Node/` — GoogleTest unit tests, one directory per node,
   mirroring the layout of `source/Node/`. Test files are named
   `gtest_<unit under test>.cpp`. Mocks and stubs that stand in for the
@@ -141,12 +145,12 @@ the `CMakeLists.txt` of its parent.
 
 ### The unit test template
 
-`tests/unit_test/Node/lidar/` is filled in as the layout to copy when adding
-tests for another node. It holds two files: a `CMakeLists.txt` with the target
-guard, the `HEADERS_DIR` list, one `add_executable()` and an
-`install(TARGETS ... DESTINATION bin)`; and a `gtest_NodeLidar.cpp` with one
-passing case, commented skeletons for the suites a node test usually carries,
-and its own `main()`.
+`tests/unit_test/Node/lidar/` is the layout to copy when adding tests for
+another node. It holds a `CMakeLists.txt` with the target guard, the
+`HEADERS_DIR` list, one `add_executable()` and an
+`install(TARGETS ... DESTINATION bin)`; a `gtest_NodeLidar.cpp` carrying the
+three suites and its own `main()`; and `Mock/FakeLidarDriver.hpp`, the fake
+that stands in for an `ILidarDriver` from `source/Library/LidarIface`.
 
 Three conventions in there are easy to get wrong.
 
