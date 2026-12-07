@@ -217,7 +217,7 @@ QCStatus_e SampleLidar::Init( std::string name, SampleConfig_t &config )
             {
                 pCloud->pDesc = &pCloud->cloud;
             }
-            pCloud->pDesc->name = "LidarPoints";
+            (void) pCloud->pDesc->name.Assign( "LidarPoints" );
             pCloud->pDesc->pBuf = pCloud->storage.data();
             pCloud->pDesc->size = pCloud->storage.size();
             pCloud->pDesc->offset = 0U;
@@ -232,7 +232,7 @@ QCStatus_e SampleLidar::Init( std::string name, SampleConfig_t &config )
         for ( uint32_t i = 0; i < imuBufferCount; i++ )
         {
             std::unique_ptr<ImuDescriptor_t> pImu( new ImuDescriptor_t() );
-            pImu->name = "LidarImu";
+            (void) pImu->name.Assign( "LidarImu" );
             imuBufferIds.push_back( static_cast<uint32_t>( nodeInit.buffers.size() ) );
             nodeInit.buffers.push_back( *pImu );
             m_imus.push_back( std::move( pImu ) );

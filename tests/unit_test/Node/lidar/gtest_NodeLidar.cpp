@@ -70,7 +70,7 @@ struct HostCloud
         : storage( static_cast<size_t>( maxPoints ) * pointStep, 0xABU ), bCustom( bCustomMsg )
     {
         BufferDescriptor_t &d = Desc();
-        d.name = "LidarPoints";
+        (void) d.name.Assign( "LidarPoints" );
         d.pBuf = storage.data();
         d.size = storage.size();
         d.offset = 0U;
@@ -157,7 +157,8 @@ DataTree OutputBuffersEntry( const std::string &name, const std::vector<uint32_t
 {
     DataTree entry;
     entry.Set<std::string>( "name", name );
-    entry.Set<uint32_t>( "bufferIds", bufferIds );
+    std::vector<uint32_t> ids = bufferIds;   // DataTree::Set takes a non-const reference
+    entry.Set<uint32_t>( "bufferIds", ids );
     return entry;
 }
 
@@ -1453,7 +1454,8 @@ TEST( NodeLidarConfig, BadOutputBuffersAndMap )
         dt.Set<std::string>( "static.name", "lidar0" );
         dt.Set<uint32_t>( "static.id", 0U );
         dt.Set<std::string>( "static.driver", "fake" );
-        dt.Set<uint32_t>( "static.bufferIds", std::vector<uint32_t>{ 0U, 1U } );   // the old key
+        std::vector<uint32_t> oldIds{ 0U, 1U };
+        dt.Set<uint32_t>( "static.bufferIds", oldIds );   // the old key
         cases.emplace_back( "no outputBuffers", dt );
     }
     {
