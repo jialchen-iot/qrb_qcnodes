@@ -19,5 +19,6 @@ else()
     message( STATUS "IMU node: XSPUBLIC_ROOT is not set, not built" )
 endif()
 
+add_subdirectory(lidar)
 add_subdirectory(realsense)
 add_subdirectory(robot_base)
